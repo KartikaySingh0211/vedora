@@ -21,6 +21,7 @@ import type { DrizzleDb } from '../../database/database.module';
 import * as schema from '../../database/schema';
 import { RedisService } from '../../infra/redis/redis.service';
 import { StorageService } from '../../infra/storage/storage.service';
+import { dispatchId, MAX_ATTEMPT, recoveryAttempt } from './job-lifecycle';
 import { TranscodeJobData } from './dto/transcode-job.dto';
 import { TranscoderWebhookDto } from './dto/transcoder-webhook.dto';
 import {
@@ -203,9 +204,8 @@ export class TranscoderService implements OnModuleInit {
   private async dispatch(
     jobData: TranscodeJobData,
   ): Promise<'queued' | 'unavailable' | 'unclaimed'> {
-    const targetAttempt = jobData.attempt || 1;
-    const stableJobId =
-      jobData.jobId || `vdr_job_${jobData.videoId}_${targetAttempt}`;
+    const targetAttempt = jobData.attempt ?? jobData.attempts ?? 1;
+    const stableJobId = dispatchId(jobData.videoId, targetAttempt);
 
     this.logger.log(
       `Enqueueing transcoding job ${stableJobId} for video ${jobData.videoId} (resolutions: ${jobData.resolutions.join(', ')})`,
@@ -218,6 +218,8 @@ export class TranscoderService implements OnModuleInit {
         enqueue_state: 'enqueued',
         active_job_id: stableJobId,
         attempt: targetAttempt,
+        // Legacy pending rows may still have zero for both counters.
+        ...(targetAttempt === 1 ? { cycle_attempt: 1 } : {}),
         enqueued_at: new Date(),
         updated_at: new Date(),
       })
@@ -352,7 +354,7 @@ export class TranscoderService implements OnModuleInit {
           await this.pushJob(rawJob);
           await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, rawJob);
           this.logger.log(
-            `Job for video ${jobData.videoId} (attempt ${jobData.attempt || 1}) safely requeued to transcode queue during shutdown.`,
+            `Job for video ${jobData.videoId} (attempt ${jobData.attempt ?? jobData.attempts ?? 1}) safely requeued to transcode queue during shutdown.`,
           );
         } catch (redisErr: unknown) {
           this.logger.warn(
@@ -385,7 +387,7 @@ export class TranscoderService implements OnModuleInit {
    */
   async executeTranscoding(jobData: TranscodeJobData): Promise<void> {
     const { videoId, resolutions, storageKey } = jobData;
-    const targetAttempt = jobData.attempt || 1;
+    const targetAttempt = jobData.attempt ?? jobData.attempts ?? 1;
 
     // 1. Distributed lock with ownership token to prevent duplicate worker execution
     const lockKey = CACHE_KEYS.transcodeLock(videoId);
@@ -699,8 +701,7 @@ export class TranscoderService implements OnModuleInit {
           `Transcoding job for video ${videoId} aborted due to graceful worker shutdown. Preserving state for recovery.`,
         );
         try {
-          const stableJobId =
-            jobData.jobId || `vdr_job_${videoId}_${targetAttempt}`;
+          const stableJobId = dispatchId(videoId, targetAttempt);
           await this.db
             .update(schema.videos)
             .set({
@@ -864,16 +865,12 @@ export class TranscoderService implements OnModuleInit {
       throw new NotFoundException(`Video with ID ${dto.videoId} not found`);
     }
 
-    // Idempotent: if already ready, acknowledge without error
-    if (video.status === 'ready' && video.master_m3u8_key === dto.masterKey) {
-      return { success: true, message: 'Video already ready (idempotent)' };
-    }
-
     if (
       dto.attempt === undefined ||
       dto.attempt === null ||
       typeof dto.attempt !== 'number' ||
       dto.attempt < 1 ||
+      dto.attempt > MAX_ATTEMPT ||
       !Number.isInteger(dto.attempt)
     ) {
       throw new BadRequestException(
@@ -882,6 +879,18 @@ export class TranscoderService implements OnModuleInit {
     }
 
     const targetAttempt = dto.attempt;
+    // Retries can publish to the same master key. Identity must match too.
+    if (video.status === 'ready') {
+      if (
+        dto.status === 'completed' &&
+        video.attempt === targetAttempt &&
+        video.master_m3u8_key === dto.masterKey
+      ) {
+        return { success: true, message: 'Video already ready (idempotent)' };
+      }
+      return { success: false, message: 'Fenced out: video already ready' };
+    }
+
 
     if (dto.status === 'failed') {
       const marked = await this.markWebhookJobFailed(
@@ -1206,7 +1215,7 @@ export class TranscoderService implements OnModuleInit {
 
   /**
    * Recovers jobs stranded in processing queue, stale dispatches, or expired worker leases.
-   * Re-enqueues interrupted jobs up to 3 attempts with authoritative attempt increment, or safely marks them failed.
+   * Each cycle permits three attempts. Redelivery preserves both counters.
    */
   async recoverStuckJobs(thresholdMs = 15 * 60 * 1000): Promise<string[]> {
     const recoveredIds: string[] = [];
@@ -1229,7 +1238,7 @@ export class TranscoderService implements OnModuleInit {
       for (const vid of staleEnqueued) {
         if (!vid || !vid.id) continue;
         const stableJobId =
-          vid.active_job_id || `vdr_job_${vid.id}_${vid.attempt || 1}`;
+          vid.active_job_id || dispatchId(vid.id, vid.attempt || 1);
         if (
           !(await this.hasDispatch(vid.id, vid.attempt || 1, stableJobId, true))
         ) {
@@ -1291,7 +1300,7 @@ export class TranscoderService implements OnModuleInit {
       for (const vid of strandedUploads) {
         if (!vid || !vid.id) continue;
         const enqueued = await this.enqueueTranscodeJob({
-          jobId: `vdr_job_${vid.id}_${vid.attempt || 1}`,
+          jobId: dispatchId(vid.id, vid.attempt || 1),
           videoId: vid.id,
           userId: vid.user_id,
           storageKey: vid.storage_key || '',
@@ -1331,16 +1340,17 @@ export class TranscoderService implements OnModuleInit {
         const lockKey = CACHE_KEYS.transcodeLock(vid.id);
         const lockVal = await this.redisService.get(lockKey);
         if (!lockVal) {
-          if (vid.attempt < 3) {
-            const nextAttempt = vid.attempt + 1;
-            const nextJobId = `vdr_job_${vid.id}_${nextAttempt}`;
+          const next = recoveryAttempt(vid);
+          if (next) {
+            const nextAttempt = next.attempt;
+            const nextJobId = dispatchId(vid.id, nextAttempt);
             const [claimedForRecovery] = await this.db
               .update(schema.videos)
               .set({
                 // Leave a replayable dispatch even if publication fails.
                 status: 'uploaded',
                 heartbeat_lease: null,
-                attempt: nextAttempt,
+                ...next,
                 active_job_id: nextJobId,
                 enqueue_state: 'enqueued',
                 enqueued_at: new Date(),
@@ -1350,6 +1360,7 @@ export class TranscoderService implements OnModuleInit {
                 and(
                   eq(schema.videos.id, vid.id),
                   eq(schema.videos.attempt, vid.attempt),
+                  eq(schema.videos.cycle_attempt, vid.cycle_attempt),
                   eq(schema.videos.status, 'processing'),
                   eq(schema.videos.enqueue_state, 'processing'),
                   lt(schema.videos.heartbeat_lease, sql`CURRENT_TIMESTAMP`),
@@ -1385,7 +1396,9 @@ export class TranscoderService implements OnModuleInit {
           } else {
             const marked = await this.markSweeperJobFailed(
               vid.id,
-              'Transcoding job exceeded maximum 3 retry attempts',
+              vid.attempt === MAX_ATTEMPT
+                ? 'Execution identity exhausted'
+                : 'Transcoding job exceeded maximum 3 retry attempts',
               vid.attempt,
             );
             if (marked) recoveredIds.push(vid.id);
@@ -1424,6 +1437,7 @@ export class TranscoderService implements OnModuleInit {
                 .select({
                   status: schema.videos.status,
                   attempt: schema.videos.attempt,
+                  cycle_attempt: schema.videos.cycle_attempt,
                   enqueue_state: schema.videos.enqueue_state,
                   active_job_id: schema.videos.active_job_id,
                   heartbeat_lease: schema.videos.heartbeat_lease,
@@ -1463,9 +1477,10 @@ export class TranscoderService implements OnModuleInit {
               ) {
                 continue;
               }
-              if (currentAttempts < 3) {
-                const nextAttempt = currentAttempts + 1;
-                const nextJobId = `vdr_job_${jobData.videoId}_${nextAttempt}`;
+              const next = recoveryAttempt(videoRecord);
+              if (next) {
+                const nextAttempt = next.attempt;
+                const nextJobId = dispatchId(jobData.videoId, nextAttempt);
 
                 // Conditional DB update must precede Redis enqueueing (P1.1)
                 const [claimedForRecovery] = await this.db
@@ -1474,7 +1489,7 @@ export class TranscoderService implements OnModuleInit {
                     // Leave a replayable dispatch even if publication fails.
                     status: 'uploaded',
                     heartbeat_lease: null,
-                    attempt: nextAttempt,
+                    ...next,
                     active_job_id: nextJobId,
                     enqueue_state: 'enqueued',
                     enqueued_at: new Date(),
@@ -1484,6 +1499,7 @@ export class TranscoderService implements OnModuleInit {
                     and(
                       eq(schema.videos.id, jobData.videoId),
                       eq(schema.videos.attempt, currentAttempts),
+                      eq(schema.videos.cycle_attempt, videoRecord.cycle_attempt),
                       eq(schema.videos.status, 'processing'),
                       eq(schema.videos.enqueue_state, 'processing'),
                       or(
@@ -1533,7 +1549,9 @@ export class TranscoderService implements OnModuleInit {
               } else {
                 const marked = await this.markSweeperJobFailed(
                   jobData.videoId,
-                  'Transcoding job exceeded maximum 3 retry attempts',
+                  currentAttempts === MAX_ATTEMPT
+                    ? 'Execution identity exhausted'
+                    : 'Transcoding job exceeded maximum 3 retry attempts',
                   currentAttempts,
                 );
                 if (marked) {

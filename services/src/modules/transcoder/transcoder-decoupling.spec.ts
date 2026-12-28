@@ -49,7 +49,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
               user_id: 'user_dec_1',
               status: 'uploaded',
               enqueue_state: 'pending',
-              attempt: 1,
+              cycle_attempt: 1, attempt: 1,
               master_m3u8_key: null,
               transcoded_size: null,
               heartbeat_lease: new Date(Date.now() + 60000),
@@ -277,7 +277,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       title: 'Stored title',
       slug: 'stored-slug',
       duration: 32,
-      attempt: 1,
+      cycle_attempt: 1, attempt: 1,
     };
     const job = {
       videoId: row.id,
@@ -327,7 +327,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
     }
 
     it('reserves the owner’s uploaded pending attempt and dispatches stored metadata', async () => {
-      mockDb.limit.mockResolvedValueOnce([{ ...row, attempt: 2 }]);
+      mockDb.limit.mockResolvedValueOnce([{ ...row, cycle_attempt: 2, attempt: 2 }]);
       mockRedis.rpush.mockResolvedValueOnce(4);
       await expect(manual()).resolves.toBeUndefined();
       expectGuard(0, { id: row.id, user_id: row.user_id });
@@ -486,7 +486,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
 
     it('retains the last processing copy when durable terminal failure is fenced out', async () => {
       processingEntry(
-        { ...processing, attempt: 3 },
+        { ...processing, cycle_attempt: 3, attempt: 3 },
         JSON.stringify({ ...job, attempt: 3, jobId: 'vdr_job_vid-a_3' }),
       );
       mockDb.returning.mockResolvedValueOnce([]);
@@ -554,7 +554,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       });
 
       it('accepts manual delivery only after confirmation', async () => {
-        mockDb.limit.mockResolvedValueOnce([{ ...row, attempt: 0 }]);
+        mockDb.limit.mockResolvedValueOnce([{ ...row, cycle_attempt: 0, attempt: 0 }]);
         if (confirmed) await expect(manual()).resolves.toBeUndefined();
         else await expect(manual()).rejects.toMatchObject({ status: 503 });
         expect(mockRedis.rpush).toHaveBeenCalledWith(
@@ -583,7 +583,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           attempt: 3,
         });
         processingEntry(
-          { ...queued, attempt: 3, active_job_id: 'vdr_job_vid-a_3' },
+          { ...queued, cycle_attempt: 3, attempt: 3, active_job_id: 'vdr_job_vid-a_3' },
           last,
         );
         await expect(transcoderService.recoverStuckJobs()).resolves.toEqual(
@@ -600,7 +600,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           mockDb.limit
             .mockResolvedValueOnce(source === 'stale' ? [queued] : [])
             .mockResolvedValueOnce(
-              source === 'pending' ? [{ ...row, attempt: 3 }] : [],
+              source === 'pending' ? [{ ...row, cycle_attempt: 3, attempt: 3 }] : [],
             )
             .mockResolvedValueOnce(source === 'expired' ? [processing] : []);
           if (source === 'interrupted') {
@@ -842,7 +842,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
             id: 'expired-lease-vid',
             user_id: 'user_1',
             status: 'processing',
-            attempt: 1,
+            cycle_attempt: 1, attempt: 1,
             storage_key: 'raw/vid.mp4',
             resolutions: ['720p'],
             title: 'Expired Video',
@@ -877,7 +877,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
             id: 'max-retry-vid',
             user_id: 'user_1',
             status: 'processing',
-            attempt: 3,
+            cycle_attempt: 3, attempt: 3,
             storage_key: 'raw/vid.mp4',
             resolutions: ['720p'],
             title: 'Max Video',
@@ -1434,7 +1434,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         id: 'vid-concurrent-sweeper',
         user_id: 'user_1',
         status: 'processing',
-        attempt: 1,
+        cycle_attempt: 1, attempt: 1,
         storage_key: 'raw/vid.mp4',
         resolutions: ['720p'],
         title: 'Sweeper Race',
@@ -1492,8 +1492,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         .mockResolvedValueOnce([]) // Step 1
         .mockResolvedValueOnce([]) // Step 2
         .mockResolvedValueOnce([]) // Step 3
-        .mockResolvedValueOnce([{ status: 'processing', attempt: 1 }]) // Step 4 select video
-        .mockResolvedValueOnce([{ status: 'uploaded', attempt: 2 }]); // winner advanced
+        .mockResolvedValueOnce([{ status: 'processing', cycle_attempt: 1, attempt: 1 }]) // Step 4 select video
+        .mockResolvedValueOnce([{ status: 'uploaded', cycle_attempt: 2, attempt: 2 }]); // winner advanced
 
       mockRedis.lrange
         .mockResolvedValueOnce([rawJob]); // Step 4 inFlight

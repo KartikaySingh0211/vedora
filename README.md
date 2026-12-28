@@ -307,6 +307,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-011](docs/decisions/ADR-011-safe-modularity-and-frontend-reusability.md)** | Frontend Reusability & Embed Player | Encapsulates video streaming into a reusable `<VedoraPlayer />` and `<EmbedVideoModal />` with HLS.js adaptive streaming and native HTML5 fallback. |
 | **[ADR-012](docs/decisions/ADR-012-worker-process-decoupling.md)** | Headless Worker Decoupling & Database Fencing | Separates ingestion and worker roles and introduces attempt checks, durable queue options and child process termination. |
 | **[ADR-013](docs/decisions/ADR-013-transcode-dispatch.md)** | Confirmed dispatch | Manual processing checks ownership and delivery. Clients must handle [404, 409 and 503](docs/api-docs/README.md#manual-dispatch-outcomes). |
+| **[ADR-014](docs/decisions/ADR-014-job-cycle.md)** | Transcode identity and upload serialization | Manual retries advance execution identity. Before activation, [preflight migration 0007](docs/decisions/ADR-014-job-cycle.md#rollout) and verify callback producers echo attempts above three. |
 
 ---
 

@@ -338,6 +338,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
           id: 'stranded-vid-99',
           status: 'processing',
           attempt: 3,
+          cycle_attempt: 3,
           updated_at: new Date(Date.now() - 3600000), // 1 hour old
         },
       ]);

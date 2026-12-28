@@ -1,8 +1,16 @@
 # Vedora V2 progress
 
-Goal 1.1 Phase A awaits human acceptance. The other 15 goals are PENDING. No completion approval or Phase B authorization. Environment setup is separate from application progress.
+Goal 1.1 Phase A is complete. Phase B is authorized for implementation and publication only. The other 15 goals are PENDING. Merge and Phase C require separate approval.
 
 ## Execution history
+
+### 2026-12-28 - Goal 1.1 Phase B
+
+The owner accepted Phase A. [PR #3](https://github.com/KartikaySingh0211/vedora/pull/3) passed [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52293919102) and was squash merged as 9723475. All four [integration jobs](https://github.com/KartikaySingh0211/vedora/actions/runs/52294194045) passed. A01 verified equal trees, retained the archive, removed temporary Phase A resources and restored clean main.
+
+The owner approved B only, including the branch, isolated worktree, commit and push. A01 based phase/v2-1.1-b-monotonic-identity on feat/v2-1.1-job-lifecycle at 9723475. A02 owned the migration, schema, lifecycle code and API annotations. A04 owned unit and integration tests, Jest configuration and generated OpenAPI. A05 reviewed the integrated code. A06 owns supporting documentation. A01 records the evidence.
+
+11B-TEST passed 146 targeted tests and seven disposable PostgreSQL 16.16 cases. 11B-QA passed with one stale status finding resolved here. Storage and Redis were simulated. No live Neon test or deployed database change. Before rollout, drain old writers and callbacks and confirm external producers echo the dispatched identity above three. See the [finding register](plans/goal-1.1.md#finding-register).
 
 ### 2026-12-28 - Stage 2 migration of Phase A
 
@@ -37,3 +45,7 @@ Owner approval covers backup, annotated V1 tag, integration and setup branches, 
 - A01 verified a local backup of 26 uncommitted files and isolated chore/v2-engineering-setup in a separate worktree. Existing phase work stays outside this branch pending migration. The [roadmap](ROADMAP.md) tracks integrated work here. All 16 goals remain pending on this baseline.
 - CI-01: main-only branch filters left intermediate changes unchecked. Extend push coverage to develop/v2, goal, phase and setup branches. Check pull requests targeting main, develop/v2, goals and phases. Preserve the existing four jobs. Direct task pushes remain excluded.
 - Before integration verify the exact setup push SHA under the [publication gate](../../PLANS.md#publication-gate-for-every-accepted-phase). Record the run and job conclusions in the handoff. If checks fail, pause integration and investigate. No release merge is authorized.
+
+## 2026-12-29 - Phase B verification and publication gate
+
+A04 corrected B-T2 after 296/297 passed. The exhausted-cycle mock now supplies cycle_attempt 3 with its original assertions. A05 approved the correction. Final isolated regression passed 297 backend cases across 21 suites, seven additional PostgreSQL 16.16 tests, and the Nest build. Generated OpenAPI was unchanged on rerun. SDK compilation, 11 SDK tests, dashboard build, landing lint and build passed. The separate test-inclusive type check still reports the ten baseline diagnostics under A-T1. The dedicated database suite ran locally with simulated Redis and storage. Standard CI does not invoke it. See [the migration and cutover procedure](../decisions/ADR-014-job-cycle.md#rollout). Publication is authorized. Merge, deployment and Phase C are pending separate approval.

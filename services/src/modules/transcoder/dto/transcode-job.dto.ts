@@ -9,7 +9,7 @@ export interface TranscodeJobData {
   slug: string;
   duration?: number;
   /**
-   * Monotonically increasing attempt number (1-based: 1, 2, 3).
+   * Monotonic per-video identity. Echo unchanged in callbacks, including values above three.
    */
   attempt?: number;
   claimedAt?: number;

@@ -57,6 +57,7 @@ describe('VideoService', () => {
   };
 
   const mockTx = {
+    for: jest.fn(),
     execute: jest.fn().mockResolvedValue([{}]),
     select: jest.fn().mockReturnThis(),
     from: jest.fn().mockReturnThis(),
@@ -178,7 +179,7 @@ describe('VideoService', () => {
     });
 
     it('should throw NotFoundException if video is not found', async () => {
-      mockTx.where.mockResolvedValueOnce([]);
+      mockTx.for.mockResolvedValueOnce([]);
       await expect(
         service.completeVideo('user_1', {
           videoId: 'vid-missing',
@@ -190,7 +191,7 @@ describe('VideoService', () => {
 
     it('should return already completed video idempotently without error', async () => {
       const completedVideo = { ...sampleDbVideo, status: 'uploaded' as const };
-      mockTx.where.mockResolvedValueOnce([completedVideo]);
+      mockTx.for.mockResolvedValueOnce([completedVideo]);
 
       const result = await service.completeVideo('user_1', {
         videoId: 'vid-uuid-1',
@@ -202,7 +203,7 @@ describe('VideoService', () => {
     });
 
     it('should reject if storage key does not match initialized key', async () => {
-      mockTx.where.mockResolvedValueOnce([sampleDbVideo]);
+      mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
 
       await expect(
         service.completeVideo('user_1', {
@@ -214,7 +215,7 @@ describe('VideoService', () => {
     });
 
     it('should reject when duplicate part numbers are provided in completeVideo', async () => {
-      mockTx.where.mockResolvedValueOnce([sampleDbVideo]);
+      mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
 
       await expect(
         service.completeVideo('user_1', {
@@ -230,7 +231,7 @@ describe('VideoService', () => {
     });
 
     it('should reject when a part has an empty or invalid ETag', async () => {
-      mockTx.where.mockResolvedValueOnce([sampleDbVideo]);
+      mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
 
       await expect(
         service.completeVideo('user_1', {
@@ -243,7 +244,7 @@ describe('VideoService', () => {
     });
 
     it('should reject and abort when storageService.completeMultipartUpload fails', async () => {
-      mockTx.where.mockResolvedValueOnce([sampleDbVideo]);
+      mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
       mockStorageService.completeMultipartUpload.mockRejectedValueOnce(
         new Error('Cloudflare R2 multipart completion failed: InvalidPart'),
       );
@@ -259,11 +260,13 @@ describe('VideoService', () => {
     });
 
     it('should update video to uploaded status and atomically increment playlist count', async () => {
-      mockTx.where.mockResolvedValueOnce([sampleDbVideo]);
+      mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
       const updatedDbVideo = {
         ...sampleDbVideo,
         status: 'uploaded' as const,
         duration: 120,
+        attempt: 1,
+        cycle_attempt: 1,
       };
       mockTx.returning.mockResolvedValueOnce([updatedDbVideo]);
 
@@ -341,13 +344,14 @@ describe('VideoService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should reset video status to uploaded and enqueue transcode job with attempt 1', async () => {
-      const failedVideo = { ...sampleDbVideo, status: 'failed' as const };
+    it('should reset video status to uploaded and enqueue the next attempt with a fresh budget', async () => {
+      const failedVideo = { ...sampleDbVideo, status: 'failed' as const, attempt: 3, cycle_attempt: 3 };
       const resetVideo = {
         ...failedVideo,
         status: 'uploaded' as const,
         enqueue_state: 'pending' as const,
-        attempt: 0,
+        attempt: 4,
+        cycle_attempt: 1,
         last_error: null,
       };
 
@@ -359,7 +363,7 @@ describe('VideoService', () => {
       expect(mockTranscoderService.enqueueTranscodeJob).toHaveBeenCalledWith(
         expect.objectContaining({
           videoId: 'vid-uuid-1',
-          attempt: 1,
+          attempt: 4,
         }),
       );
     });

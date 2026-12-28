@@ -24,6 +24,7 @@ import {
   ApiPayloadTooLargeResponse,
   ApiQuery,
   ApiSecurity,
+  ApiServiceUnavailableResponse,
   ApiTags,
   ApiUnauthorizedResponse,
 } from '@nestjs/swagger';
@@ -106,7 +107,7 @@ export class VideoController {
       'Completes multipart upload session, marks video status as "uploaded", and automatically enqueues background HLS transcoding job.',
   })
   @ApiOkResponse({
-    description: 'Video upload confirmed and processing job queued',
+    description: 'Video upload confirmed. Background dispatch may still be pending.',
     type: VideoResponseDto,
   })
   @ApiBadRequestResponse({
@@ -119,6 +120,10 @@ export class VideoController {
   })
   @ApiNotFoundResponse({
     description: 'Video not found or not owned by authenticated user',
+    type: ErrorResponseDto,
+  })
+  @ApiServiceUnavailableResponse({
+    description: 'Another transaction holds the video lock. Retry completion later.',
     type: ErrorResponseDto,
   })
   async completeVideo(
@@ -202,7 +207,7 @@ export class VideoController {
   @ApiOperation({
     summary: 'Retry failed video transcoding',
     description:
-      'Resets attempt accounting and enqueues a fresh transcoding job for a video currently in terminal failed status.',
+      'Reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.',
   })
   @ApiParam({
     name: 'id',
@@ -210,11 +215,11 @@ export class VideoController {
     example: '3fa85f64-5717-4562-b3fc-2c963f66afa6',
   })
   @ApiOkResponse({
-    description: 'Transcoding job re-enqueued successfully',
+    description: 'Retry reserved. Queue delivery may still be pending.',
     type: VideoResponseDto,
   })
   @ApiBadRequestResponse({
-    description: 'Video is not in failed status',
+    description: 'Video is not failed, the observed attempt changed or no new identity is available',
     type: ErrorResponseDto,
   })
   @ApiNotFoundResponse({
