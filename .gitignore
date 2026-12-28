@@ -75,3 +75,8 @@ services/storage_local/
 # Agent workspace configurations and rules (local only)
 .agents/
 GEMINI.md
+
+# Local engineering instructions and Codex configuration
+.codex/
+AGENTS.md
+PLANS.md
