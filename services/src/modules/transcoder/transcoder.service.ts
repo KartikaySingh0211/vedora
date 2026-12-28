@@ -11,7 +11,7 @@ import {
   OnModuleInit,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { and, eq, lt, or, ne, gt, isNull, sql } from 'drizzle-orm';
+import { and, eq, lt, or, lte, sql } from 'drizzle-orm';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -21,7 +21,18 @@ import type { DrizzleDb } from '../../database/database.module';
 import * as schema from '../../database/schema';
 import { RedisService } from '../../infra/redis/redis.service';
 import { StorageService } from '../../infra/storage/storage.service';
-import { dispatchId, MAX_ATTEMPT, recoveryAttempt } from './job-lifecycle';
+import {
+  callbackGuard,
+  claimGuard,
+  dispatchId,
+  leaseExpiry,
+  MAX_ATTEMPT,
+  recoveryAttempt,
+  recoveryGuard,
+  type RecoverySnapshot,
+  terminalFields,
+  workerGuard,
+} from './job-lifecycle';
 import { TranscodeJobData } from './dto/transcode-job.dto';
 import { TranscoderWebhookDto } from './dto/transcoder-webhook.dto';
 import {
@@ -104,7 +115,10 @@ export class TranscoderService implements OnModuleInit {
       this.logger.log(
         `Awaiting termination of active FFmpeg process for video ${this.activeVideoId}...`,
       );
-      await this.ffmpegService.terminateActiveProcess(this.activeVideoId, 10000);
+      await this.ffmpegService.terminateActiveProcess(
+        this.activeVideoId,
+        10000,
+      );
     }
   }
 
@@ -329,9 +343,12 @@ export class TranscoderService implements OnModuleInit {
     }
 
     this.activeVideoId = jobData.videoId;
+    let released = false;
 
     try {
-      await this.executeTranscoding(jobData);
+      await this.executeTranscoding(jobData, () => {
+        released = true;
+      });
     } catch (err: unknown) {
       if (this.isShuttingDown) {
         this.logger.warn(
@@ -346,7 +363,7 @@ export class TranscoderService implements OnModuleInit {
       }
     } finally {
       this.activeVideoId = null;
-      if (this.isShuttingDown) {
+      if (released) {
         // Safe graceful shutdown queue management:
         // Safely requeue the job back to QUEUE_KEY before removing from PROCESSING_QUEUE_KEY
         // so it remains immediately recoverable and is not lost if the process exits.
@@ -361,7 +378,7 @@ export class TranscoderService implements OnModuleInit {
             `Failed to requeue job to Redis during shutdown for video ${jobData.videoId}: ${(redisErr as Error).message}`,
           );
         }
-      } else {
+      } else if (!this.isShuttingDown) {
         // Remove successfully completed or permanently failed job from processing queue
         await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, rawJob);
       }
@@ -385,9 +402,24 @@ export class TranscoderService implements OnModuleInit {
    * Performs real FFmpeg probing, rendition filtering (no upscaling), H.264/AAC encoding,
    * segment writing, and atomic database lifecycle transitions with database fencing.
    */
-  async executeTranscoding(jobData: TranscodeJobData): Promise<void> {
+  async executeTranscoding(
+    jobData: TranscodeJobData,
+    onReleased?: () => void,
+  ): Promise<void> {
     const { videoId, resolutions, storageKey } = jobData;
-    const targetAttempt = jobData.attempt ?? jobData.attempts ?? 1;
+    const targetAttempt = jobData.attempt ?? jobData.attempts;
+    if (
+      !targetAttempt ||
+      !Number.isInteger(targetAttempt) ||
+      targetAttempt < 1 ||
+      targetAttempt > MAX_ATTEMPT ||
+      jobData.jobId !== dispatchId(videoId, targetAttempt)
+    ) {
+      this.logger.warn(
+        `Invalid dispatch identity for video ${videoId}. Skipping.`,
+      );
+      return;
+    }
 
     // 1. Distributed lock with ownership token to prevent duplicate worker execution
     const lockKey = CACHE_KEYS.transcodeLock(videoId);
@@ -404,53 +436,44 @@ export class TranscoderService implements OnModuleInit {
       return;
     }
 
-    // Database Fencing on Claim: Worker claims row only if attempt matches and video is eligible
-    const [fencedClaim] = await this.db
-      .update(schema.videos)
-      .set({
-        status: 'processing',
-        enqueue_state: 'processing',
-        active_job_id: lockToken,
-        heartbeat_lease: new Date(Date.now() + 60_000),
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.videos.id, videoId),
-          eq(schema.videos.attempt, targetAttempt),
-          or(
-            eq(schema.videos.status, 'uploaded'),
-            and(
-              eq(schema.videos.status, 'processing'),
-              or(
-                isNull(schema.videos.heartbeat_lease),
-                lt(schema.videos.heartbeat_lease, new Date()),
-              ),
-            ),
-          ),
-        ),
-      )
-      .returning({ id: schema.videos.id });
-
-    if (!fencedClaim) {
-      this.logger.warn(
-        `Worker fenced out on claim for video ${videoId} attempt ${targetAttempt}. Skipping redundant execution.`,
-      );
-      await this.redisService.releaseLock(lockKey, lockToken);
-      return;
-    }
-
-    // Active lock renewal heartbeat: extends 600s TTL every 30s during long transcoding
     let isLockValid = true;
     let renewalTimer: NodeJS.Timeout | null = null;
-    if (acquired) {
+    let executing = false;
+    const jobDir = path.join(
+      os.tmpdir(),
+      'vedora-jobs',
+      `${videoId}-${Date.now()}`,
+    );
+    let cleanupNeeded = false;
+
+    try {
+      // Database Fencing on Claim: Worker claims row only if attempt matches and video is eligible
+      const [fencedClaim] = await this.db
+        .update(schema.videos)
+        .set({
+          status: 'processing',
+          enqueue_state: 'processing',
+          active_job_id: lockToken,
+          heartbeat_lease: leaseExpiry(videoId),
+          last_error: null,
+          updated_at: sql`clock_timestamp()`,
+        })
+        .where(claimGuard(videoId, targetAttempt))
+        .returning({ id: schema.videos.id });
+
+      if (!fencedClaim) {
+        this.logger.warn(
+          `Worker fenced out on claim for video ${videoId} attempt ${targetAttempt}. Skipping redundant execution.`,
+        );
+        return;
+      }
+
+      // The database lease still needs a heartbeat if Redis was unavailable.
       renewalTimer = setInterval(async () => {
         try {
-          const renewed = await this.redisService.renewLock(
-            lockKey,
-            lockToken,
-            600,
-          );
+          const renewed =
+            !acquired ||
+            (await this.redisService.renewLock(lockKey, lockToken, 600));
           if (!renewed) {
             isLockValid = false;
             this.logger.error(
@@ -462,16 +485,9 @@ export class TranscoderService implements OnModuleInit {
           const [fencedLease] = await this.db
             .update(schema.videos)
             .set({
-              heartbeat_lease: new Date(Date.now() + 60_000),
+              heartbeat_lease: leaseExpiry(videoId),
             })
-            .where(
-              and(
-                eq(schema.videos.id, videoId),
-                eq(schema.videos.attempt, targetAttempt),
-                eq(schema.videos.status, 'processing'),
-                eq(schema.videos.active_job_id, lockToken),
-              ),
-            )
+            .where(workerGuard(videoId, targetAttempt, lockToken))
             .returning({ id: schema.videos.id });
 
           if (!fencedLease) {
@@ -493,41 +509,29 @@ export class TranscoderService implements OnModuleInit {
       if (typeof renewalTimer.unref === 'function') {
         renewalTimer.unref();
       }
-    }
 
-    // 2. Check if video is already ready (Idempotency)
-    const [existing] = await this.db
-      .select({
-        status: schema.videos.status,
-        masterKey: schema.videos.master_m3u8_key,
-      })
-      .from(schema.videos)
-      .where(eq(schema.videos.id, videoId))
-      .limit(1);
+      // 2. Check if video is already ready (Idempotency)
+      const [existing] = await this.db
+        .select({
+          status: schema.videos.status,
+          masterKey: schema.videos.master_m3u8_key,
+        })
+        .from(schema.videos)
+        .where(eq(schema.videos.id, videoId))
+        .limit(1);
 
-    if (existing?.status === 'ready' && existing.masterKey) {
-      this.logger.log(
-        `Video ${videoId} is already ready. Skipping redundant job.`,
-      );
-      if (renewalTimer) {
-        clearInterval(renewalTimer);
+      if (existing?.status === 'ready' && existing.masterKey) {
+        this.logger.log(
+          `Video ${videoId} is already ready. Skipping redundant job.`,
+        );
+        return;
       }
-      await this.redisService.releaseLock(lockKey, lockToken);
-      return;
-    }
 
-    this.logger.log(
-      `Transcoding video ${videoId} started (attempt ${targetAttempt}).`,
-    );
+      this.logger.log(
+        `Transcoding video ${videoId} started (attempt ${targetAttempt}).`,
+      );
 
-    const jobDir = path.join(
-      os.tmpdir(),
-      'vedora-jobs',
-      `${videoId}-${Date.now()}`,
-    );
-    let cleanupNeeded = false;
-
-    try {
+      executing = true;
       if (!this.ffmpegService) {
         throw new Error('FfmpegService is not available for video transcoding');
       }
@@ -664,23 +668,13 @@ export class TranscoderService implements OnModuleInit {
       const [fencedReady] = await this.db
         .update(schema.videos)
         .set({
-          status: 'ready',
-          enqueue_state: 'pending',
+          ...terminalFields('ready'),
           master_m3u8_key: masterManifestKey,
           transcoded_size: transcodeResult.totalTranscodedBytes,
           duration: transcodeResult.probedDuration || jobData.duration || 0,
           resolutions: targetRenditions.map((r) => r.name),
-          active_job_id: null,
-          updated_at: new Date(),
         })
-        .where(
-          and(
-            eq(schema.videos.id, videoId),
-            eq(schema.videos.attempt, targetAttempt),
-            eq(schema.videos.status, 'processing'),
-            eq(schema.videos.active_job_id, lockToken),
-          ),
-        )
+        .where(workerGuard(videoId, targetAttempt, lockToken))
         .returning({ id: schema.videos.id });
 
       if (!fencedReady) {
@@ -694,6 +688,8 @@ export class TranscoderService implements OnModuleInit {
       );
       return;
     } catch (err: unknown) {
+      // A failed claim or readiness read grants no authority to write failure.
+      if (!executing) throw err;
       const rawMsg = err instanceof Error ? err.message : String(err);
       const sanitized = this.sanitizeErrorMessage(rawMsg);
       if (this.isShuttingDown) {
@@ -702,22 +698,22 @@ export class TranscoderService implements OnModuleInit {
         );
         try {
           const stableJobId = dispatchId(videoId, targetAttempt);
-          await this.db
+          const [released] = await this.db
             .update(schema.videos)
             .set({
               status: 'uploaded',
               enqueue_state: 'enqueued',
               active_job_id: stableJobId,
               heartbeat_lease: null,
-              updated_at: new Date(),
+              enqueued_at: sql`clock_timestamp()`,
+              updated_at: sql`clock_timestamp()`,
             })
-            .where(
-              and(
-                eq(schema.videos.id, videoId),
-                eq(schema.videos.attempt, targetAttempt),
-                eq(schema.videos.status, 'processing'),
-                eq(schema.videos.active_job_id, lockToken),
-              ),
+            .where(workerGuard(videoId, targetAttempt, lockToken))
+            .returning({ id: schema.videos.id });
+          if (released) onReleased?.();
+          else
+            this.logger.warn(
+              `Shutdown release fenced out for video ${videoId}.`,
             );
         } catch (dbErr: unknown) {
           this.logger.warn(
@@ -758,17 +754,21 @@ export class TranscoderService implements OnModuleInit {
       if (renewalTimer) {
         clearInterval(renewalTimer);
       }
-      await this.ffmpegService.terminateActiveProcess(videoId, 5000);
-      if (cleanupNeeded && fs.existsSync(jobDir)) {
-        try {
-          fs.rmSync(jobDir, { recursive: true, force: true });
-        } catch (cleanupErr: unknown) {
-          this.logger.warn(
-            `Failed to clean up job directory ${jobDir}: ${(cleanupErr as Error).message}`,
-          );
+      try {
+        if (executing)
+          await this.ffmpegService.terminateActiveProcess(videoId, 5000);
+        if (cleanupNeeded && fs.existsSync(jobDir)) {
+          try {
+            fs.rmSync(jobDir, { recursive: true, force: true });
+          } catch (cleanupErr: unknown) {
+            this.logger.warn(
+              `Failed to clean up job directory ${jobDir}: ${(cleanupErr as Error).message}`,
+            );
+          }
         }
+      } finally {
+        if (acquired) await this.redisService.releaseLock(lockKey, lockToken);
       }
-      await this.redisService.releaseLock(lockKey, lockToken);
     }
   }
 
@@ -786,9 +786,7 @@ export class TranscoderService implements OnModuleInit {
       '# Generated by Vedora Transcoder Engine',
     ];
 
-    const codecAttr = hasAudio
-      ? 'avc1.4d401f,mp4a.40.2'
-      : 'avc1.4d401f';
+    const codecAttr = hasAudio ? 'avc1.4d401f,mp4a.40.2' : 'avc1.4d401f';
 
     for (const rend of renditions) {
       const config = RENDITION_LADDER[rend];
@@ -854,12 +852,13 @@ export class TranscoderService implements OnModuleInit {
     // Verify signature
     this.verifyWebhookSignature(signature, rawPayload);
 
-    // Find video
-    const [video] = await this.db
-      .select()
-      .from(schema.videos)
-      .where(eq(schema.videos.id, dto.videoId))
-      .limit(1);
+    const loadVideo = () =>
+      this.db
+        .select()
+        .from(schema.videos)
+        .where(eq(schema.videos.id, dto.videoId))
+        .limit(1);
+    const [video] = await loadVideo();
 
     if (!video) {
       throw new NotFoundException(`Video with ID ${dto.videoId} not found`);
@@ -883,6 +882,7 @@ export class TranscoderService implements OnModuleInit {
     if (video.status === 'ready') {
       if (
         dto.status === 'completed' &&
+        dto.masterKey?.endsWith('.m3u8') &&
         video.attempt === targetAttempt &&
         video.master_m3u8_key === dto.masterKey
       ) {
@@ -890,7 +890,6 @@ export class TranscoderService implements OnModuleInit {
       }
       return { success: false, message: 'Fenced out: video already ready' };
     }
-
 
     if (dto.status === 'failed') {
       const marked = await this.markWebhookJobFailed(
@@ -902,6 +901,10 @@ export class TranscoderService implements OnModuleInit {
         this.logger.warn(
           `Webhook failure registration for video ${dto.videoId} fenced out (attempt ${targetAttempt}).`,
         );
+        return {
+          success: false,
+          message: 'Fenced out: failure not registered',
+        };
       }
       return { success: false, message: 'Transcoding failure registered' };
     }
@@ -911,57 +914,27 @@ export class TranscoderService implements OnModuleInit {
       throw new BadRequestException('Invalid master manifest key format');
     }
 
-    // Verify whether an active local worker currently holds the distributed lock and an active lease
-    let localLock: string | null = null;
-    try {
-      localLock = await this.redisService.get(
-        CACHE_KEYS.transcodeLock(dto.videoId),
-      );
-    } catch {
-      localLock = null;
-    }
-
-    if (
-      localLock &&
-      video.heartbeat_lease &&
-      new Date(video.heartbeat_lease) > new Date()
-    ) {
-      this.logger.warn(
-        `Webhook ready registration for video ${dto.videoId} rejected: active local worker ${localLock} holds valid lease until ${video.heartbeat_lease.toISOString()}.`,
-      );
-      return {
-        success: false,
-        message:
-          'Fenced out: active local worker is currently processing this video',
-      };
-    }
-
-    // Update video to ready with fencing: matching attempt, processing status, and NO active local worker lease
+    // The database owns the lease decision even when Redis is unavailable.
     const [fencedReady] = await this.db
       .update(schema.videos)
       .set({
-        status: 'ready',
-        enqueue_state: 'pending',
-        active_job_id: null,
+        ...terminalFields('ready'),
         master_m3u8_key: dto.masterKey,
         duration: dto.totalDuration,
         transcoded_size: BigInt(dto.transcodedSize),
-        updated_at: new Date(),
       })
-      .where(
-        and(
-          eq(schema.videos.id, dto.videoId),
-          eq(schema.videos.attempt, targetAttempt),
-          eq(schema.videos.status, 'processing'),
-          or(
-            isNull(schema.videos.heartbeat_lease),
-            lt(schema.videos.heartbeat_lease, new Date()),
-          ),
-        ),
-      )
+      .where(callbackGuard(dto.videoId, targetAttempt))
       .returning({ id: schema.videos.id });
 
     if (!fencedReady) {
+      const [latest] = await loadVideo();
+      if (
+        latest?.status === 'ready' &&
+        latest.attempt === targetAttempt &&
+        latest.master_m3u8_key === dto.masterKey
+      ) {
+        return { success: true, message: 'Video already ready (idempotent)' };
+      }
       this.logger.warn(
         `Webhook ready registration for video ${dto.videoId} fenced out: video is no longer in processing state, attempt changed, or active worker holds lease.`,
       );
@@ -1057,148 +1030,49 @@ export class TranscoderService implements OnModuleInit {
     attempt: number,
     ownerToken: string,
   ): Promise<boolean> {
-    if (!ownerToken || typeof ownerToken !== 'string' || ownerToken.trim().length === 0) {
+    if (
+      !ownerToken ||
+      typeof ownerToken !== 'string' ||
+      ownerToken.trim().length === 0
+    ) {
       this.logger.error(
         `Worker failure transition rejected for video ${videoId}: mandatory ownerToken is missing or invalid.`,
       );
       return false;
     }
-    const sanitizedReason = this.sanitizeErrorMessage(reason);
-    this.logger.warn(
-      `Marking video ${videoId} as failed by worker (attempt ${attempt}, owner: ${ownerToken}): ${sanitizedReason}`,
-    );
-
-    const [fenced] = await this.db
-      .update(schema.videos)
-      .set({
-        status: 'failed',
-        enqueue_state: 'pending',
-        attempt,
-        active_job_id: null,
-        heartbeat_lease: null,
-        last_error: sanitizedReason,
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.videos.id, videoId),
-          eq(schema.videos.attempt, attempt),
-          eq(schema.videos.status, 'processing'),
-          eq(schema.videos.active_job_id, ownerToken),
-          gt(schema.videos.heartbeat_lease, new Date()),
-        ),
-      )
-      .returning({ id: schema.videos.id });
-
-    if (!fenced) {
-      this.logger.warn(
-        `Fenced out from marking video ${videoId} as failed: worker ${ownerToken} lost ownership, lease expired, or status changed.`,
-      );
-      return false;
-    }
-    return true;
+    return this.failJob(workerGuard(videoId, attempt, ownerToken), reason);
   }
 
-  /**
-   * Safely marks a video as failed when reported by an external cloud transcoder webhook.
-   * FENCING:
-   * 1. Requires exact matching video ID.
-   * 2. Requires exact matching attempt number.
-   * 3. Requires status = 'processing'.
-   * 4. Prohibits overwriting active local worker: heartbeat_lease must be NULL or expired.
-   */
   async markWebhookJobFailed(
     videoId: string,
     reason: string,
     attempt: number,
   ): Promise<boolean> {
-    const sanitizedReason = this.sanitizeErrorMessage(reason);
-    this.logger.warn(
-      `Marking video ${videoId} as failed via webhook (attempt ${attempt}): ${sanitizedReason}`,
-    );
-
-    const [fenced] = await this.db
-      .update(schema.videos)
-      .set({
-        status: 'failed',
-        enqueue_state: 'pending',
-        attempt,
-        active_job_id: null,
-        heartbeat_lease: null,
-        last_error: sanitizedReason,
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.videos.id, videoId),
-          eq(schema.videos.attempt, attempt),
-          eq(schema.videos.status, 'processing'),
-          or(
-            isNull(schema.videos.heartbeat_lease),
-            lt(schema.videos.heartbeat_lease, new Date()),
-          ),
-        ),
-      )
-      .returning({ id: schema.videos.id });
-
-    if (!fenced) {
-      this.logger.warn(
-        `Webhook failure registration for video ${videoId} fenced out: active worker holds valid lease or status changed.`,
-      );
-      return false;
-    }
-    return true;
+    return this.failJob(callbackGuard(videoId, attempt), reason);
   }
 
-  /**
-   * Safely marks a video as terminal failed when recovery sweeper exhausts maximum retries.
-   * FENCING:
-   * 1. Requires exact matching video ID.
-   * 2. Requires exact matching attempt number.
-   * 3. Requires status = 'processing'.
-   * 4. Requires heartbeat_lease IS NULL or expired.
-   */
   async markSweeperJobFailed(
     videoId: string,
     reason: string,
     attempt: number,
+    observed: RecoverySnapshot,
   ): Promise<boolean> {
-    const sanitizedReason = this.sanitizeErrorMessage(reason);
-    this.logger.warn(
-      `Marking video ${videoId} as terminal failed by sweeper (attempt ${attempt}): ${sanitizedReason}`,
-    );
-
-    const [fenced] = await this.db
-      .update(schema.videos)
-      .set({
-        status: 'failed',
-        enqueue_state: 'pending',
-        attempt,
-        active_job_id: null,
-        heartbeat_lease: null,
-        last_error: sanitizedReason,
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(schema.videos.id, videoId),
-          eq(schema.videos.attempt, attempt),
-          eq(schema.videos.status, 'processing'),
-          or(
-            isNull(schema.videos.heartbeat_lease),
-            lt(schema.videos.heartbeat_lease, new Date()),
-          ),
-        ),
-      )
-      .returning({ id: schema.videos.id });
-
-    if (!fenced) {
-      this.logger.warn(
-        `Sweeper failure registration for video ${videoId} fenced out: attempt ${attempt} is no longer active, lease active, or status changed.`,
-      );
+    if (recoveryAttempt({ attempt, cycle_attempt: observed.cycle_attempt })) {
       return false;
     }
-    return true;
+    return this.failJob(recoveryGuard(videoId, attempt, observed), reason);
+  }
+
+  private async failJob(
+    guard: ReturnType<typeof workerGuard>,
+    reason: string,
+  ): Promise<boolean> {
+    const [failed] = await this.db
+      .update(schema.videos)
+      .set(terminalFields('failed', this.sanitizeErrorMessage(reason)))
+      .where(guard)
+      .returning({ id: schema.videos.id });
+    return Boolean(failed);
   }
 
   /**
@@ -1321,7 +1195,7 @@ export class TranscoderService implements OnModuleInit {
       );
     }
 
-    // 3. Recovery of Expired Worker Leases / Crashed Workers (heartbeat_lease < NOW())
+    // 3. Recovery of Expired Worker Leases / Crashed Workers (heartbeat_lease <= database time)
     try {
       const expiredLeases = await this.db
         .select()
@@ -1330,7 +1204,7 @@ export class TranscoderService implements OnModuleInit {
           and(
             eq(schema.videos.status, 'processing'),
             eq(schema.videos.enqueue_state, 'processing'),
-            lt(schema.videos.heartbeat_lease, new Date()),
+            lte(schema.videos.heartbeat_lease, sql`clock_timestamp()`),
           ),
         )
         .limit(50);
@@ -1356,16 +1230,7 @@ export class TranscoderService implements OnModuleInit {
                 enqueued_at: new Date(),
                 updated_at: new Date(),
               })
-              .where(
-                and(
-                  eq(schema.videos.id, vid.id),
-                  eq(schema.videos.attempt, vid.attempt),
-                  eq(schema.videos.cycle_attempt, vid.cycle_attempt),
-                  eq(schema.videos.status, 'processing'),
-                  eq(schema.videos.enqueue_state, 'processing'),
-                  lt(schema.videos.heartbeat_lease, sql`CURRENT_TIMESTAMP`),
-                ),
-              )
+              .where(recoveryGuard(vid.id, vid.attempt, vid))
               .returning({ id: schema.videos.id });
 
             if (!claimedForRecovery) {
@@ -1400,6 +1265,7 @@ export class TranscoderService implements OnModuleInit {
                 ? 'Execution identity exhausted'
                 : 'Transcoding job exceeded maximum 3 retry attempts',
               vid.attempt,
+              vid,
             );
             if (marked) recoveredIds.push(vid.id);
           }
@@ -1471,9 +1337,7 @@ export class TranscoderService implements OnModuleInit {
               if (
                 !videoRecord ||
                 videoRecord.status !== 'processing' ||
-                videoRecord.attempt !== currentAttempts ||
-                (videoRecord.heartbeat_lease &&
-                  videoRecord.heartbeat_lease.getTime() > Date.now())
+                videoRecord.attempt !== currentAttempts
               ) {
                 continue;
               }
@@ -1496,19 +1360,10 @@ export class TranscoderService implements OnModuleInit {
                     updated_at: new Date(),
                   })
                   .where(
-                    and(
-                      eq(schema.videos.id, jobData.videoId),
-                      eq(schema.videos.attempt, currentAttempts),
-                      eq(schema.videos.cycle_attempt, videoRecord.cycle_attempt),
-                      eq(schema.videos.status, 'processing'),
-                      eq(schema.videos.enqueue_state, 'processing'),
-                      or(
-                        isNull(schema.videos.heartbeat_lease),
-                        lt(
-                          schema.videos.heartbeat_lease,
-                          sql`CURRENT_TIMESTAMP`,
-                        ),
-                      ),
+                    recoveryGuard(
+                      jobData.videoId,
+                      currentAttempts,
+                      videoRecord,
                     ),
                   )
                   .returning({ id: schema.videos.id });
@@ -1553,6 +1408,7 @@ export class TranscoderService implements OnModuleInit {
                     ? 'Execution identity exhausted'
                     : 'Transcoding job exceeded maximum 3 retry attempts',
                   currentAttempts,
+                  videoRecord,
                 );
                 if (marked) {
                   await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, rawJob);

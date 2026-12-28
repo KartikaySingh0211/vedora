@@ -178,6 +178,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'test-video-id-01',
+      attempt: 1,
+      jobId: 'vdr_job_test-video-id-01_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['720p', '360p'],
@@ -228,6 +230,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     await expect(
       service.executeTranscoding({
         videoId: 'corrupt-vid-id',
+        attempt: 1,
+        jobId: 'vdr_job_corrupt-vid-id_1',
         userId: 'user-01',
         storageKey: 'raw/non-existent-video.mp4',
         resolutions: ['720p'],
@@ -263,6 +267,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     await expect(
       service.executeTranscoding({
         videoId: 'upload-fail-vid',
+        attempt: 1,
+        jobId: 'vdr_job_upload-fail-vid_1',
         userId: 'user-01',
         storageKey: realVideoKey,
         resolutions: ['360p'],
@@ -294,6 +300,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'concurrent-vid',
+      attempt: 1,
+      jobId: 'vdr_job_concurrent-vid_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['360p'],
@@ -315,6 +323,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'lock-test-vid',
+      attempt: 1,
+      jobId: 'vdr_job_lock-test-vid_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['360p'],

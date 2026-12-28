@@ -77,6 +77,7 @@ const signature = crypto
     "message": "Video marked ready"
   }
   ```
+- Signed callbacks may write only the matching processing attempt when both owner and lease are absent or the lease has expired. Equality counts as expired. A Redis miss cannot override a live lease. A fenced failure returns `Fenced out: failure not registered`. See [BUG-020](../bug-fixes/BUG-020-lease-ownership.md).
 - Inspect `success`. An already ready video acknowledges only a completed callback matching both attempt and master key. A stale attempt or conflicting ready callback cannot overwrite the result. A registered failure also returns `success: false`.
 - **`400 Bad Request`** for invalid payload or out-of-range attempt. **`401 Unauthorized`** for missing or invalid signing credentials. **`404 Not Found`** for unknown video.
 

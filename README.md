@@ -308,6 +308,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-012](docs/decisions/ADR-012-worker-process-decoupling.md)** | Headless Worker Decoupling & Database Fencing | Separates ingestion and worker roles and introduces attempt checks, durable queue options and child process termination. |
 | **[ADR-013](docs/decisions/ADR-013-transcode-dispatch.md)** | Confirmed dispatch | Manual processing checks ownership and delivery. Clients must handle [404, 409 and 503](docs/api-docs/README.md#manual-dispatch-outcomes). |
 | **[ADR-014](docs/decisions/ADR-014-job-cycle.md)** | Transcode identity and upload serialization | Manual retries advance execution identity. Before activation, [preflight migration 0007](docs/decisions/ADR-014-job-cycle.md#rollout) and verify callback producers echo attempts above three. |
+| **[ADR-015](docs/decisions/ADR-015-lease-ownership.md)** | Worker ownership and signed results | Verify exact job IDs and account for lease expiry. See [BUG-020](docs/bug-fixes/BUG-020-lease-ownership.md). |
 
 ---
 

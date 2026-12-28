@@ -207,7 +207,7 @@ Signed payload posted to `POST /api/v1/transcoder/webhook`.
 | `renditions` | `string[]` | Yes | Transcoded ladders (e.g. `['720p', '1080p']`) |
 | `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
-| `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
+| `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. The [lease guard](../decisions/ADR-015-lease-ownership.md) also applies. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
 | `errorMessage` | `string` | No | Failure details if status is `'failed'` |
 
 ---

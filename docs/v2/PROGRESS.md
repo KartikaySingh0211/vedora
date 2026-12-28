@@ -1,8 +1,16 @@
 # Vedora V2 progress
 
-Goal 1.1 Phase A is complete. Phase B is authorized for implementation and publication only. The other 15 goals are PENDING. Merge and Phase C require separate approval.
+Goal 1.1 Phases A and B are complete. Phase C is authorized through publication and awaits acceptance. The other 15 goals are PENDING. Merge and Phase D require separate approval.
 
 ## Execution history
+
+### 2026-12-29 - Goal 1.1 Phase C
+
+The owner approved Phase B integration and cleanup. [03049e7](https://github.com/KartikaySingh0211/vedora/commit/03049e7b1eae056d9a710555dc17f092978ff03c) passed [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52360234930) and [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52360913500). [PR #4](https://github.com/KartikaySingh0211/vedora/pull/4) was squash merged into the Goal 1.1 branch. [Integration CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52361309344) passed all four jobs after retrying the landing checkout timeout on the same commit. A01 verified identical trees, synchronized the goal, retained backups and ignored artifacts, then removed the Phase B worktree and branches. The checkout runtime warning remains for CI maintenance.
+
+A01 created `phase/v2-1.1-c-lease-ownership` in `vedora-worktrees/v2-1.1-c-lease-ownership` from `feat/v2-1.1-job-lifecycle` at [211ea3b](https://github.com/KartikaySingh0211/vedora/commit/211ea3b3d345e1381f23ec740a28b5580c53d5b6). A02 owned the service and lifecycle guards. A04 owned transcoder tests, PostgreSQL integration and generated OpenAPI. A05 independently reviewed the corrections and passed the integrated revision. A06 reconciled documentation. A01 coordinates integration and publication.
+
+[BUG-020](../bug-fixes/BUG-020-lease-ownership.md) records F05, F07 and the review and test corrections. A04 verified 112 baseline and 181 transcoder tests with overlap plus 13 PostgreSQL cases. See [engineering evidence](../ENGINEERING_LOG.md#phase-c-lease-ownership). No deployment, merge or Phase D approval.
 
 ### 2026-12-28 - Goal 1.1 Phase B
 

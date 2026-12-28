@@ -1,6 +1,6 @@
 # BUG-019 - Reused execution identities and concurrent upload completion
 
-2026-12-28 - Vedora engineering team - Backend / Videos and transcoder - Critical - Phase B targeted verification passed, acceptance pending
+2026-12-28 - Vedora engineering team - Backend / Videos and transcoder - Critical - Phase B integrated in [PR #4](https://github.com/KartikaySingh0211/vedora/pull/4)
 
 ## Symptoms and evidence
 

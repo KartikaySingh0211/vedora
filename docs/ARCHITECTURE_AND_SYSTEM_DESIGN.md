@@ -405,9 +405,9 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Redis Queue Durability**: Redis instances are configured with `--maxmemory-policy noeviction` (preventing silent drop of transcode queue items under memory pressure) and `--appendonly yes` (AOF persistence alongside periodic RDB snapshots).
 - **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. If compensation fails, the stale reservation scan checks both lists for the exact dispatch after fifteen minutes by default. It can replay missing work.
 - **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. Recovery advances expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
-- **Heartbeat & Lock Renewal**: While active, the transcoder worker periodically renews an execution lock (`vedora:transcode:lock:<videoId>`) with a 600-second TTL every 30 seconds, concurrently updating the database `heartbeat_lease`. If lock renewal fails, execution immediately halts and active FFmpeg processes are cleanly terminated.
+- **Heartbeat and ownership**. A 30-second heartbeat extends the 60-second database lease and any acquired 600-second Redis lock. Database renewal continues during degraded acquisition. Uploads require Redis ownership. Renewal, shutdown release and terminal worker writes require the current token, attempt, both processing states and a live lease. [ADR-015](decisions/ADR-015-lease-ownership.md) and [BUG-020](bug-fixes/BUG-020-lease-ownership.md) cover expiry and cleanup.
 - **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies one execution per video. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
-- **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Renewal and finalization guards remain distinct. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
+- **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Signed callbacks may finish an ownerless, leaseless processing attempt or one with an expired lease. Recovery requires an actual expired lease. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
 - **Graceful Shutdown & Child Process Await**: On `SIGTERM`/`SIGINT`, workers stop polling, issue `SIGTERM` to active FFmpeg child processes, await graceful termination (10s), escalate to `SIGKILL` if necessary, purge local scratch directories, and only then safely release Redis locks.
 
 ### 7.2 Visual Proof: Worker Transcoding Execution
@@ -463,7 +463,7 @@ sequenceDiagram
     Worker->>Queue: RPOPLPUSH vedora:transcode:queue -> vedora:transcode:processing
     Queue-->>Worker: Return Job Payload (jobId: vdr_job_vid_1, attempt: 1)
     Worker->>Lock: SETNX transcode:lock:<videoId> (TTL: 600s, Token: UUID)
-    Worker->>DB: UPDATE video SET status = 'processing', enqueue_state = 'processing' WHERE id = :vid AND attempt = 1
+    Worker->>DB: Claim uploaded/enqueued 1 with matching dispatch ID and no lease
 
     Note over Worker: Phase 2: Worker Crash / GC Pause Incident
     Worker->>Worker: FFmpeg child process begins transcode...
@@ -472,12 +472,12 @@ sequenceDiagram
     Note over Lock: Lock TTL expires after 600s without heartbeat renewal
 
     Note over Sweeper,DB: Phase 3: Automated Stuck-Job Reconciliation & Fencing Protection
-    Sweeper->>DB: SELECT videos WHERE status = 'processing' AND heartbeat_lease < NOW()
+    Sweeper->>DB: Scan processing rows with lease at or before database time
     Sweeper->>Lock: GET transcode:lock:<videoId>
     Lock-->>Sweeper: null (Expired!)
 
     alt Cycle below three and identity available
-        Sweeper->>DB: Reserve uploaded/enqueued 2/2 if still processing 1/1 with expired lease
+        Sweeper->>DB: Reserve 2/2 only if processing owner, 1/1 and expiry still match
         alt Reservation won
             Sweeper->>Queue: RPUSH attempt 2 with stable ID
             alt Positive queue length
@@ -489,13 +489,13 @@ sequenceDiagram
             Note over Sweeper: Skip replacement publication
         end
     else Cycle exhausted or no identity available
-        Sweeper->>DB: UPDATE video SET status = 'failed', last_error = 'Retries exhausted' WHERE id = :vid
+        Sweeper->>DB: Fail only the same processing owner, attempt and exhausted cycle with expired lease
     end
 
     Note over Worker,DB: Phase 4: Stale Worker Revives (Zombie Fencing Test)
     Worker->>Worker: Worker 1 finishes stale FFmpeg execution
-    Worker->>DB: UPDATE video SET status = 'ready' WHERE id = :vid AND attempt = 1 AND status = 'processing'
-    Note over Worker,DB: If the attempt advanced or became terminal, the stale update affects zero rows
+    Worker->>DB: Request ready for processing attempt 1 with original token and live lease
+    Note over Worker,DB: Changed state, owner, attempt or expired lease prevents the write
 ```
 
 ---
