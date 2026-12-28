@@ -465,8 +465,10 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         ...processing,
         heartbeat_lease: new Date(Date.now() + 60000),
       });
+      mockDb.returning.mockResolvedValueOnce([]); // database rejects live lease
+      mockDb.limit.mockResolvedValueOnce([processing]);
       await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
-      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockDb.returning).toHaveBeenCalledTimes(1);
       expect(mockRedis.lrem).not.toHaveBeenCalled();
       expect(mockRedis.rpush).not.toHaveBeenCalled();
     });
@@ -565,9 +567,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
 
       it('retains the original shutdown payload until delivery succeeds', async () => {
         mockRedis.rpoplpush.mockResolvedValueOnce(raw);
-        jest
-          .spyOn(transcoderService, 'executeTranscoding')
-          .mockImplementationOnce(async () => {
+        mockStorage.downloadObjectToFile.mockImplementationOnce(async () => {
             await transcoderService.shutdown('SIGTERM');
             throw new Error('interrupted');
           });
@@ -894,7 +894,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         expect.objectContaining({
           status: 'failed',
           last_error: 'Transcoding job exceeded maximum 3 retry attempts',
-          attempt: 3,
+          active_job_id: null,
+          heartbeat_lease: null,
           enqueue_state: 'pending',
         }),
       );
@@ -921,7 +922,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 1,
+          active_job_id: null,
+          heartbeat_lease: null,
         }),
       );
     });
@@ -968,7 +970,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 1,
+          active_job_id: null,
+          heartbeat_lease: null,
         }),
       );
     });
@@ -1001,7 +1004,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 1,
+          active_job_id: null,
+          heartbeat_lease: null,
           last_error: 'Worker B encounters genuine error',
         }),
       );
@@ -1016,7 +1020,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 2,
+          active_job_id: null,
+          heartbeat_lease: null,
           last_error: 'Real transcode error',
         }),
       );
@@ -1050,7 +1055,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 2,
+          active_job_id: null,
+          heartbeat_lease: null,
         }),
       );
     });
@@ -1148,7 +1154,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           heartbeat_lease: new Date(Date.now() + 60_000), // active lease
         },
       ]);
-      mockRedis.get.mockResolvedValueOnce('active-worker-token'); // worker holds Redis lock
+      mockDb.returning.mockResolvedValueOnce([]); // live lease blocks signed callback
 
       const payloadObj = {
         videoId: 'vid-webhook-success-active-worker',
@@ -1165,9 +1171,9 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       const res = await transcoderService.handleWebhook(sig, rawPayload, payloadObj as any);
 
       expect(res.success).toBe(false);
-      expect(res.message).toContain('Fenced out: active local worker is currently processing this video');
-      // DB update for ready was not committed
-      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(res.message).toContain('Fenced out: active worker holds lease');
+      expect(mockDb.returning).toHaveBeenCalledTimes(1);
+      expect(mockRedis.get).not.toHaveBeenCalled();
     });
 
     it('should allow webhook success after the worker lease expires or for external cloud job', async () => {
@@ -1246,8 +1252,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       const vidId = 'vid-worker-after-webhook';
       const lockKey = CACHE_KEYS.transcodeLock(vidId);
 
-      // 1. Worker claims row
-      mockDb.returning.mockResolvedValueOnce([{ id: vidId }]); // claim succeeds
+      // The callback guard rejects the live lease.
+      mockDb.returning.mockResolvedValueOnce([]);
 
       // 2. An intervening webhook arrives while worker is processing
       mockDb.limit.mockResolvedValueOnce([
@@ -1280,7 +1286,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(webhookRes.success).toBe(false);
 
       // 3. Local worker finishes transcoding and commits ready
-      mockDb.returning.mockResolvedValueOnce([{ id: vidId }]); // ready commit succeeds
+      mockDb.returning.mockResolvedValueOnce([{ id: vidId }]).mockResolvedValueOnce([{ id: vidId }]); // claim and ready
 
       await expect(
         transcoderService.executeTranscoding({
@@ -1405,7 +1411,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
 
       mockRedis.rpoplpush.mockResolvedValueOnce(rawJob);
       // Simulate shutdown occurring while executeTranscoding is executing
-      jest.spyOn(transcoderService, 'executeTranscoding').mockImplementationOnce(async () => {
+      mockStorage.downloadObjectToFile.mockImplementationOnce(async () => {
         (transcoderService as any).isShuttingDown = true;
         throw new Error('Interrupted by SIGTERM');
       });

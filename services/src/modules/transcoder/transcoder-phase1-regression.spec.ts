@@ -358,6 +358,8 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
   describe('Task 1.3 & 1.5: Transcoder & Storage Failures Never Produce READY', () => {
     const jobPayload = {
       videoId,
+      attempt: 1,
+      jobId: 'vdr_job_' + videoId + '_1',
       userId: 'user-1',
       storageKey: 'videos/vid-1/source.mp4',
       resolutions: ['720p'],
@@ -487,7 +489,8 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
-          attempt: 3,
+          active_job_id: null,
+          heartbeat_lease: null,
         }),
       );
     });

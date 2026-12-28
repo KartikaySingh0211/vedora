@@ -397,7 +397,7 @@ The owner may retry a failed video. A 200 response returns the reserved video wi
   }
   ```
 
-Echo the exact dispatched `attempt` including values above three. Inspect `success` even on HTTP 200. See [callback behavior](WEBHOOKS_AND_EVENTS.md#response).
+Echo the exact dispatched `attempt` including values above three. Inspect `success` even on HTTP 200. A live database lease blocks external results. [BUG-020](../bug-fixes/BUG-020-lease-ownership.md) explains the guard. See [callback behavior](WEBHOOKS_AND_EVENTS.md#response).
 
 #### `POST /api/v1/transcoder/process/:videoId`
 - **Auth**: Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts).

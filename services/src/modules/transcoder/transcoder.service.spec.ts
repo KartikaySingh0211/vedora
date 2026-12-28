@@ -237,6 +237,8 @@ describe('TranscoderService', () => {
     it('should execute transcoding, upload manifests, and set status to ready', async () => {
       await service.executeTranscoding({
         videoId: 'vid-123',
+        attempt: 1,
+        jobId: 'vdr_job_vid-123_1',
         userId: 'user-1',
         storageKey: 'videos/vid-123/raw.mp4',
         resolutions: ['720p'],

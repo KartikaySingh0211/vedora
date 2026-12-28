@@ -1,3 +1,10 @@
+import {
+  claimGuard,
+  workerGuard,
+  callbackGuard,
+  dispatchId,
+  leaseExpiry,
+} from '../src/modules/transcoder/job-lifecycle';
 import { createHmac, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
@@ -31,6 +38,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
   const secret = randomUUID();
   const storage = { completeMultipartUpload: jest.fn() };
   const redis = {
+    lrem: jest.fn(),
     rpush: jest.fn().mockResolvedValue(1),
     lrange: jest.fn().mockResolvedValue([]),
     get: jest.fn().mockResolvedValue(null),
@@ -267,5 +275,248 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       cycle_attempt: 3,
     });
     expect(redis.rpush).toHaveBeenCalledTimes(3);
+  });
+  async function running(attempt = 1) {
+    await migrateThrough(6);
+    const id = await seed('processing', attempt);
+    await migrateThrough();
+    await pool.query(
+      "UPDATE videos SET enqueue_state='processing',enqueued_at=now(),last_error='old' WHERE id=$1",
+      [id],
+    );
+    return id;
+  }
+
+  function signed(
+    id: string,
+    attempt: number,
+    status: 'completed' | 'failed' = 'completed',
+    masterKey = 'videos/' + id + '/master.m3u8',
+  ) {
+    const dto = {
+      videoId: id,
+      attempt,
+      status,
+      masterKey,
+      totalDuration: 10,
+      renditions: ['720p'],
+      transcodedSize: 100,
+      errorMessage: 'external failure',
+    };
+    const body = JSON.stringify(dto);
+    return worker.handleWebhook(
+      'sha256=' + createHmac('sha256', secret).update(body).digest('hex'),
+      body,
+      dto,
+    );
+  }
+
+  const cleared = {
+    active_job_id: null,
+    heartbeat_lease: null,
+    enqueued_at: null,
+    enqueue_state: 'pending',
+  };
+
+  it.each([1, 3])(
+    'preserves ownerless external attempt %i despite a leftover processing delivery',
+    async (attempt) => {
+      const id = await running(attempt);
+      const before = await read(id);
+      redis.lrange.mockResolvedValue([
+        JSON.stringify({
+          videoId: id,
+          attempt,
+          jobId: dispatchId(id, attempt),
+        }),
+      ]);
+      try {
+        await expect(worker.recoverStuckJobs()).resolves.toEqual([]);
+        expect(await read(id)).toEqual(before);
+        expect(redis.rpush).not.toHaveBeenCalled();
+        expect(redis.lrem).not.toHaveBeenCalled();
+      } finally {
+        redis.lrange.mockResolvedValue([]);
+      }
+      if (attempt === 3) {
+        await expect(signed(id, attempt, 'failed')).resolves.toMatchObject({
+          message: 'Transcoding failure registered',
+        });
+        expect(await read(id)).toMatchObject({
+          ...cleared,
+          status: 'failed',
+          attempt,
+          last_error: 'external failure',
+        });
+        await expect(signed(id, attempt)).resolves.toMatchObject({
+          success: false,
+        });
+        return;
+      }
+      const results = await Promise.all([
+        signed(id, attempt),
+        signed(id, attempt),
+      ]);
+      expect(results.map((r) => r.message).sort()).toEqual([
+        'Video already ready (idempotent)',
+        'Video marked ready',
+      ]);
+      const ready = await read(id);
+      expect(ready).toMatchObject({
+        ...cleared,
+        status: 'ready',
+        last_error: null,
+        attempt,
+      });
+      await expect(signed(id, attempt)).resolves.toMatchObject({
+        success: true,
+        message: 'Video already ready (idempotent)',
+      });
+      await expect(signed(id, attempt + 1)).resolves.toMatchObject({
+        success: false,
+      });
+      await expect(
+        signed(id, attempt, 'completed', 'other.m3u8'),
+      ).resolves.toMatchObject({ success: false });
+      await expect(signed(id, 0)).rejects.toMatchObject({ status: 400 });
+      expect(await read(id)).toEqual(ready);
+    },
+  );
+
+  it.each([true, false])(
+    'admits only one terminal transition during worker/callback race, live=%s',
+    async (live) => {
+      const id = await running();
+      await pool.query(
+        "UPDATE videos SET active_job_id='owner', heartbeat_lease=clock_timestamp()+$2::interval WHERE id=$1",
+        [id, live ? '1 minute' : '-1 minute'],
+      );
+      const before = await read(id);
+      expect(
+        await worker.markWorkerJobFailed(id, 'wrong owner', 1, 'old'),
+      ).toBe(false);
+      expect(
+        await worker.markWorkerJobFailed(id, 'wrong attempt', 2, 'owner'),
+      ).toBe(false);
+      expect(await read(id)).toEqual(before);
+      const [failed, callback] = await Promise.all([
+        worker.markWorkerJobFailed(id, 'failure', 1, 'owner'),
+        signed(id, 1),
+      ]);
+      expect([failed, callback.success]).toEqual([live, !live]);
+      const after = await read(id);
+      expect(after).toMatchObject({
+        ...cleared,
+        status: live ? 'failed' : 'ready',
+        attempt: 1,
+      });
+      expect(await worker.markWorkerJobFailed(id, 'again', 1, 'owner')).toBe(
+        false,
+      );
+      expect(await read(id)).toEqual(after);
+    },
+  );
+
+  it('uses strict worker expiry and inclusive callback expiry at the identical database instant', async () => {
+    const id = await running();
+    const db = drizzle(pool);
+    // Freeze just the database clock in the generated predicates for this boundary check.
+    await pool.query(
+      "UPDATE videos SET active_job_id='owner',heartbeat_lease='2026-01-01 00:00:00+00' WHERE id=$1",
+      [id],
+    );
+    for (const [guard, expected] of [
+      [workerGuard(id, 1, 'owner'), 0],
+      [callbackGuard(id, 1), 1],
+    ] as const) {
+      const query = db
+        .select({ id: schema.videos.id })
+        .from(schema.videos)
+        .where(guard)
+        .toSQL();
+      expect(query.sql).toContain('clock_timestamp()');
+      const result = await pool.query(
+        query.sql.replaceAll(
+          'clock_timestamp()',
+          "timestamptz '2026-01-01 00:00:00+00'",
+        ),
+        query.params,
+      );
+      expect(result.rowCount).toBe(expected);
+    }
+  });
+
+  it('starts the full claim lease after lock acquisition and refuses late renewal', async () => {
+    const id = await running();
+    const db = drizzle(pool);
+    const updated = (guard: ReturnType<typeof claimGuard>) =>
+      db
+        .update(schema.videos)
+        .set({
+          status: 'processing',
+          enqueue_state: 'processing',
+          active_job_id: 'owner',
+          heartbeat_lease: leaseExpiry(id),
+        })
+        .where(guard)
+        .returning({ id: schema.videos.id })
+        .execute();
+    await pool.query(
+      "UPDATE videos SET status='uploaded',enqueue_state='enqueued',active_job_id=$2 WHERE id=$1",
+      [id, dispatchId(id, 1)],
+    );
+    const queued = await read(id);
+    await expect(updated(claimGuard(id, 2))).resolves.toEqual([]);
+    await worker.executeTranscoding({
+      videoId: id,
+      attempt: 1,
+      jobId: 'wrong',
+      title: 'video',
+      slug: 'video',
+      userId: 'owner',
+      resolutions: [],
+      storageKey: 'raw',
+    });
+    expect(await read(id)).toEqual(queued);
+    const lock = await pool.connect();
+    try {
+      for (const claim of [true, false]) {
+        if (!claim)
+          await pool.query(
+            "UPDATE videos SET heartbeat_lease=clock_timestamp()+interval '1 second' WHERE id=$1",
+            [id],
+          );
+        const before = await read(id);
+        await lock.query('BEGIN');
+        await lock.query('SELECT id FROM videos WHERE id=$1 FOR UPDATE', [id]);
+        const pending = updated(
+          claim ? claimGuard(id, 1) : workerGuard(id, 1, 'owner'),
+        );
+        let blocked = false;
+        for (let i = 0; i < 50 && !blocked; i++) {
+          const row = await lock.query(
+            'SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS blocked',
+          );
+          blocked = row.rows[0].blocked;
+          if (!blocked) await delay(10);
+        }
+        await delay(claim ? 150 : 1100);
+        const release = (
+          await lock.query('SELECT clock_timestamp() AS instant')
+        ).rows[0].instant;
+        await lock.query('COMMIT');
+        expect(await pending).toEqual(claim ? [{ id }] : []);
+        expect(blocked).toBe(true);
+        const current = await read(id);
+        if (claim)
+          expect(
+            current.heartbeat_lease.getTime() - release.getTime(),
+          ).toBeGreaterThanOrEqual(60000);
+        else expect(current).toEqual(before);
+      }
+    } finally {
+      await lock.query('ROLLBACK');
+      lock.release();
+    }
   });
 });

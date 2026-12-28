@@ -26,7 +26,8 @@ This directory serves as the centralized, immutable engineering ledger for all b
 | [BUG-016](./BUG-016-static-linux-ffprobe-segfault-ts-segment-probe-ci.md) | 2026-10-30 | CI / Live E2E Transcoder Test / FFprobe | Medium | Linux static ffprobe binary SIGSEGV on standalone MPEG-TS segment probing in GitHub Actions CI | Resolved |
 | [BUG-017](./BUG-017-player-settings-transparent-control-bar-validation-rejection.md) | 2026-10-31 | Backend / Player Settings & Dashboard | Medium | Player settings rejection on 'transparent' control bar background preset | Resolved |
 | [BUG-018](./BUG-018-transcode-dispatch.md) | 2026-12-28 | Backend / Transcoder | Critical | Unconfirmed publication, unsafe manual reservation and interrupted handoffs | Phase A accepted |
-| [BUG-019](./BUG-019-job-cycle.md) | 2026-12-28 | Backend / Videos and transcoder | Critical | Execution identity reuse and concurrent completion side effects | Phase B targeted checks passed, acceptance pending |
+| [BUG-019](./BUG-019-job-cycle.md) | 2026-12-28 | Backend / Videos and transcoder | Critical | Execution identity reuse and concurrent completion side effects | Phase B integrated |
+| [BUG-020](./BUG-020-lease-ownership.md) | 2026-12-29 | Backend / Transcoder | High | Stale worker and recovery writes, leaked ownership | Phase C verification passed, acceptance pending |
 
 ---
 
