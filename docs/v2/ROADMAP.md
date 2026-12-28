@@ -2,7 +2,7 @@
 
 ### Improvement 1 — Fault-tolerant architecture
 
-- **1.1** — Reliable job lifecycle and state management. **PENDING**
+- **1.1** — Reliable job lifecycle and state management. **IN PROGRESS** · [Plan v1 and findings](plans/goal-1.1.md#finding-register) · [Phase A awaits acceptance](PROGRESS.md)
 - **1.2** — Retry strategies and dead-letter queue. **PENDING**
 - **1.3** — Crash recovery, idempotency, and data consistency. **PENDING**
 - **1.4** — Resource management and graceful shutdown. **PENDING**

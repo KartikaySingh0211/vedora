@@ -393,8 +393,8 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
 
 #### `POST /api/v1/transcoder/process/:videoId`
 - **Auth**: Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts).
-- **Summary**: Enqueue manual background transcode job in Redis transcode queue.
-- **Response**: `202 Accepted` — [`TranscoderProcessResponseDto`](services/src/modules/transcoder/dto/transcoder-response.dto.ts#L18-L31)
+- **Summary**: Request dispatch of an owned, uploaded video. The server uses the stored UUID, source and rendition settings. No body is required.
+- **Response**: `202 Accepted` — [`TranscoderProcessResponseDto`](SCHEMAS_AND_MODELS.md#transcoderprocessresponsedto)
   ```json
   {
     "status": "enqueued",
@@ -403,6 +403,18 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
   ```
 
 ---
+
+#### Manual dispatch outcomes
+
+| HTTP | Meaning and caller action |
+| --- | --- |
+| 202 | Redis confirmed publication or the exact current job is already in the main queue. Poll the video status for processing progress. |
+| 401 | Authenticate before submitting. |
+| 404 | Video missing or owned by another user. Check the ID and credentials. |
+| 409 | Ineligible state or missing source. Refresh video status. Do not force another dispatch. |
+| 503 | Delivery unconfirmed, including when only a processing-list copy exists. Check status before retrying with backoff. The job may still run. |
+
+Clients that previously assumed unconditional acceptance must handle these outcomes. Upload completion still runs dispatch asynchronously. See [BUG-018](../bug-fixes/BUG-018-transcode-dispatch.md) and the [OpenAPI contract](../openapi.json).
 
 ### 7. Player Settings & Public Embeds (`/api/v1/player-settings`)
 

@@ -392,12 +392,13 @@ cloudflare-r2-bucket/
 Vedora uses a resilient Redis-backed queue without heavy third-party dependencies:
 
 ### 7.1 Delivery Semantics & Durability Hardening
-- **At-Least-Once Delivery**: Jobs are guaranteed to be processed at least once. Exactly-once processing is NOT claimed at the transport layer; instead, idempotency and concurrency fencing are enforced at the PostgreSQL database layer (`uploaded` $\to$ `processing` $\to$ `ready`).
-- **Atomic Job Claiming (`RPOPLPUSH`)**: Workers claim jobs from `vedora:transcode:queue` into `vedora:transcode:processing` in a single atomic Redis operation. If a worker crashes or is killed by OS/OOM killer, the job payload is never lost from Redis.
+- **Delivery model**. Workers atomically move a payload from `vedora:transcode:queue` to `vedora:transcode:processing` with RPOPLPUSH. PostgreSQL and Redis commit separately. Recovery targets at-least-once delivery and duplicates remain possible. See [ADR-013](decisions/ADR-013-transcode-dispatch.md) and [BUG-018](bug-fixes/BUG-018-transcode-dispatch.md).
+- **Manual dispatch**. The API loads the owned record and reserves uploaded/pending rows under owner, source and attempt guards. A positive integer RPUSH or a main-queue match on stored video UUID, job ID and attempt confirms delivery. A processing-only copy can be stranded. [HTTP 503](api-docs/README.md#manual-dispatch-outcomes) means the outcome is uncertain.
 - **Redis Queue Durability**: Redis instances are configured with `--maxmemory-policy noeviction` (preventing silent drop of transcode queue items under memory pressure) and `--appendonly yes` (AOF persistence alongside periodic RDB snapshots).
-- **PostgreSQL Durable Enqueue Markers**: PostgreSQL maintains `enqueue_state ('pending' | 'enqueued' | 'processing')`, `active_job_id ('vdr_job_<videoId>_<attempt>')`, and `enqueued_at` timestamps. This guarantees that videos waiting in queue backlogs are never redundantly re-dispatched.
+- **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. If compensation fails, the stale reservation scan checks both lists for the exact dispatch after fifteen minutes by default. It can replay missing work.
+- **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. Recovery advances expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
 - **Heartbeat & Lock Renewal**: While active, the transcoder worker periodically renews an execution lock (`vedora:transcode:lock:<videoId>`) with a 600-second TTL every 30 seconds, concurrently updating the database `heartbeat_lease`. If lock renewal fails, execution immediately halts and active FFmpeg processes are cleanly terminated.
-- **Monotonic Database Fencing**: Every video record contains an authoritative integer `attempt` counter. Workers fence claim (`WHERE id = :videoId AND attempt = :attempt`) and final status updates (`WHERE id = :videoId AND attempt = :attempt AND status = 'processing'`). Stale workers whose locks expired during network partitions are prevented from overwriting subsequent attempts.
+- **Fencing limits**. The active job ID becomes a private worker token during processing. Replacement writes recheck lease eligibility. Manual retry still resets the attempt counter, and renewal and completion predicates still differ. [F03–F07](v2/plans/goal-1.1.md#finding-register) describe remaining work.
 - **Graceful Shutdown & Child Process Await**: On `SIGTERM`/`SIGINT`, workers stop polling, issue `SIGTERM` to active FFmpeg child processes, await graceful termination (10s), escalate to `SIGKILL` if necessary, purge local scratch directories, and only then safely release Redis locks.
 
 ### 7.2 Visual Proof: Worker Transcoding Execution
@@ -417,7 +418,9 @@ flowchart TD
         APIQueue[(Redis Transcode Queue)]
         API -->|1. Complete Upload| APIDB
         API -->|2. Atomic Enqueue Marker\n(enqueue_state='enqueued')| APIDB
-        API -->|3. RPUSH vdr_job_<id>_1| APIQueue
+        API -->|3. Publish current attempt| APIQueue
+        APIQueue -.->|Positive integer confirms delivery| API
+        API -.->|Unconfirmed push, guarded return to pending| APIDB
     end
 
     subgraph Execution ["Transcoding Engine Layer (APP_ROLE=worker)"]
@@ -465,9 +468,17 @@ sequenceDiagram
     Lock-->>Sweeper: null (Expired!)
 
     alt Recovery Attempt < 3
-        Sweeper->>DB: UPDATE video SET attempt = 2, enqueue_state = 'enqueued' WHERE id = :vid AND attempt = 1
-        Sweeper->>Queue: RPUSH vedora:transcode:queue (jobId: vdr_job_vid_2, attempt: 2)
-        Note over Queue: New Worker claims attempt 2
+        Sweeper->>DB: Reserve uploaded/enqueued attempt 2 if still processing attempt 1 with expired lease
+        alt Reservation won
+            Sweeper->>Queue: RPUSH attempt 2 with stable ID
+            alt Positive queue length
+                Note over Queue: Attempt 2 available for claim
+            else Unconfirmed
+                Note over DB: Reservation remains eligible for stale dispatch reconciliation
+            end
+        else Lost reservation
+            Note over Sweeper: Skip replacement publication
+        end
     else Retries Exhausted (>= 3)
         Sweeper->>DB: UPDATE video SET status = 'failed', last_error = 'Retries exhausted' WHERE id = :vid
     end
@@ -475,8 +486,7 @@ sequenceDiagram
     Note over Worker,DB: Phase 4: Stale Worker Revives (Zombie Fencing Test)
     Worker->>Worker: Worker 1 finishes stale FFmpeg execution
     Worker->>DB: UPDATE video SET status = 'ready' WHERE id = :vid AND attempt = 1 AND status = 'processing'
-    DB-->>Worker: 0 rows updated! (Fenced out: attempt is now 2)
-    Worker->>Worker: Fencing exception triggered; aborts without corrupting DB!
+    Note over Worker,DB: If the attempt advanced or became terminal, the stale update affects zero rows
 ```
 
 ---
