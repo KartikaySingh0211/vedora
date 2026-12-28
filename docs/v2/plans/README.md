@@ -1,0 +1,18 @@
+# Execution plans
+
+After auditing a goal, create goal-X.Y.md here and link it below. Follow the root PLANS.md workflow. Preserve approval history when revising scope.
+
+## Plan template
+
+- Goal ID, objective, revision, status and exclusions
+- Current behavior with code, tests, ADRs and evidence
+- Gaps, constraints, alternatives, trade-offs and proposed decision
+- For each phase, give ID, outcome, dependencies, owners, exact paths, contracts, acceptance criteria, verification commands, risks and rollback
+- Human plan approval, authorized phase, revision and date
+- Results, outstanding issues, human completion acceptance and date
+- [Branch hierarchy](../../../PLANS.md#branch-hierarchy-and-integration), base and integrated SHAs, worktree ownership, explicit Git approvals, merge method and cleanup evidence
+- Published commit, GitHub Actions run URL, per-job conclusions, failure corrections and final verification status per [publication gate](../../../PLANS.md#publication-gate-for-every-accepted-phase)
+
+## Plan index
+
+No goal plans integrated on this branch.
