@@ -1678,3 +1678,8 @@ The root cause was that `UpdatePlayerSettingsDto.controlBarBg` in `services/src/
 - Verified all relative paths to `docs/assets/demo/*.mp4` and `docs/assets/screenshots/*.png` resolve from their respective Markdown document locations.
 - Verified zero application source code, configuration, or database migration files were modified.
 - `git diff --check`: 0 whitespace errors or conflict markers.
+
+## 2026-12-28 - V2 engineering and CI setup
+
+A01 established [branch isolation and approval gates](../PLANS.md#branch-hierarchy-and-integration) and project-scoped Codex roles in .codex. [Stage 1](v2/PROGRESS.md) records the V1 baseline, backup and CI-01. Only branch filters change in .github/workflows/ci.yml. Compare all four jobs with V1 and require successful setup-branch CI before integration. No product changes or phase migration are included.
+Local validation on an isolated archive of 6bd62d8 passed 240 backend tests in 20 suites and 11 SDK tests in 5 suites. Backend build, SDK compilation, dashboard build and landing-page lint and build exited 0. No Phase A source or tests were included.

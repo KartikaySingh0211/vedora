@@ -4,9 +4,16 @@ on:
   push:
     branches:
       - main
+      - develop/v2
+      - 'feat/v2-*'
+      - 'phase/v2-*'
+      - 'chore/v2-*'
   pull_request:
     branches:
       - main
+      - develop/v2
+      - 'feat/v2-*'
+      - 'phase/v2-*'
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
