@@ -319,6 +319,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         {
           id: videoId,
           user_id: 'user_1',
+          attempt: 1,
           status: 'ready',
           master_m3u8_key: sampleDto.masterKey,
         },
@@ -439,7 +440,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         .mockResolvedValueOnce([]) // stranded uploads
         .mockResolvedValueOnce([]) // expired lease scan
         .mockResolvedValueOnce([
-          { id, status: 'processing', enqueue_state: 'processing', attempt, heartbeat_lease: null },
+          { id, status: 'processing', enqueue_state: 'processing', attempt, cycle_attempt: attempt, heartbeat_lease: null },
         ]);
       mockDb.returning.mockResolvedValueOnce([{ id }]);
     }

@@ -1,6 +1,6 @@
 # Goal 1.1 — Reliable job lifecycle and state management
 
-Revision 1 · 2026-12-28 · baseline 6bd62d8 · **Plan approved, Phase A only authorized**
+Revision 1 · 2026-12-28 · baseline 6bd62d8 · **Phase A accepted, Phase B authorized through publication**
 
 Make each accepted transcode traceable to one durable current attempt. Reject stale writers, avoid false delivery acknowledgments and leave interrupted handoffs discoverable. Preserve the five public video statuses, Redis lists, worker topology and existing three-attempt recovery budget. This proposal covers persisted lifecycle decisions. Retry scheduling and DLQ belong to 1.2, broader crash recovery and R2 artifact consistency to 1.3, shutdown redesign to 1.4. No exactly-once delivery claim.
 
@@ -90,7 +90,9 @@ From root, use the baseline command and add named suite paths after --runTestsBy
 
 Run full regression and build in an isolated workspace per phase. Inspect generated Swagger and build outputs. A06 owns affected docs/ARCHITECTURE_AND_SYSTEM_DESIGN.md, docs/ENGINEERING_LOG.md, docs/api-docs/SCHEMAS_AND_MODELS.md, docs/openapi.json and a new numbered ADR after decision acceptance. Follow incident logging rules where applicable. Missing live prerequisites mean BLOCKED for those criteria. Require A04 and A05 PASS, documentation review, final regression and human acceptance per PLANS.md. Never advance automatically.
 
-2026-12-28 — Human approved v1, the recommended approach and execution of A only. [A verification passed](../PROGRESS.md) with 296 backend tests and a successful build. [ADR-013](../../decisions/ADR-013-transcode-dispatch.md) records the implemented dispatch decision. No completion approval. Schema rollout and later phases require separate authorization.
+2026-12-28 — Human approved v1, the recommended approach and execution of A only. [A verification passed](../PROGRESS.md) with 296 backend tests and a successful build. [ADR-013](../../decisions/ADR-013-transcode-dispatch.md) records the implemented dispatch decision. Subsequent owner approvals covered Phase A integration and cleanup.
+
+2026-12-28 - The owner approved Phase B at 9723475 through branch publication. See [progress](../PROGRESS.md) for ownership, verification and scope. No deployment, merge or Phase C approval. Rollback before activation leaves the additive schema unused only with writers stopped. The new check can reject legacy writers, so restore compatible constraints before resuming them. After activation preserve high-water identities and roll forward.
 
 ## Finding register
 
@@ -98,8 +100,9 @@ Run full regression and build in an isolated workspace per phase. Inspect genera
 | --- | --- | --- |
 | F01 | Redis adapter resolves zero on failure. Dispatch, shutdown and recovery can acknowledge absent work. | A02/A require positive pushes and preserve replayable intent. |
 | F02 | Manual route constructs a storage path and returns 202 without an owner/status guard or delivery evidence. | A02/A scope the reservation, use stored metadata and classify outcomes. |
-| F03 | Manual retry resets identity, allowing historical callbacks to match a new cycle. Concurrent retry can return no row. | A02/B separate identity from budget and classify losing retries. |
-| F04 | Two completion readers can both update by ID and increment accounting. | A02/B serialize completion and count only the winner. |
+| F03 | Manual retry resets identity, allowing historical callbacks to match a new cycle. Concurrent retry can return no row. | B implemented. Conditional retry advances identity and restarts cycle_attempt. Concurrent loser returns 400. Verified through attempt six on PostgreSQL. |
+| F04 | Two completion readers can both update by ID and increment accounting. | B implemented. Lock the owned video before storage. Only the winner counts. Tested contention timeout and concurrent completion on PostgreSQL. |
+| B-T1 | The E2E Jest configuration failed loading ESM Nest dependencies. | A04 aligned the transform allowlist with the unit config. Seven PostgreSQL tests passed. |
 | F05 | Claim omits dispatch identity. Renewal and success omit live lease checks. Success may retain a lease. | A02/C centralize guarded transitions and cleanup. |
 | F06 | Recovery can leave processing/enqueued outside stale dispatch scans. Queue comparison uses video ID alone. | A02/A protect failed handoffs. A02/D reconcile exact attempts and legacy combinations. |
 | F07 | A sweeper decision can predate a renewed lease. | A02/C–D recheck ownership and database time at mutation. |

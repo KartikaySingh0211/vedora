@@ -4,6 +4,7 @@ import {
   NotFoundException,
   BadRequestException,
   UnauthorizedException,
+  ServiceUnavailableException,
   Logger,
   Optional,
 } from '@nestjs/common';
@@ -24,6 +25,7 @@ import {
   getUserStorageCapBytes,
   GIB_BYTES,
 } from '../../config/plans.config';
+import { dispatchId, nextAttempt } from '../transcoder/job-lifecycle';
 import { TranscoderService } from '../transcoder/transcoder.service';
 
 export interface VideoResponse {
@@ -260,11 +262,26 @@ export class VideoService {
     }
 
     const result = await this.db.transaction(async (tx) => {
-      // 1. Fetch video record scoped to owner
+      // Serialize contenders before the provider call. The second request sees
+      // the committed row or gets a retryable timeout rather than double counting.
+      await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
       const [videoRecord] = await tx
         .select()
         .from(videos)
-        .where(and(eq(videos.id, dto.videoId), eq(videos.user_id, userId)));
+        .where(and(eq(videos.id, dto.videoId), eq(videos.user_id, userId)))
+        .for('update')
+        .catch((error: unknown) => {
+          // Drizzle can wrap the PostgreSQL lock timeout as the cause.
+          const pg = error as { code?: string; cause?: { code?: string } };
+          if (pg?.code === '55P03' || pg?.cause?.code === '55P03') {
+            throw new ServiceUnavailableException(
+              'Upload completion busy. Retry later.',
+            );
+          }
+          throw error;
+        });
+      // Do not impose the admission timeout on accounting after the provider call.
+      await tx.execute(sql`SET LOCAL lock_timeout = DEFAULT`);
 
       if (!videoRecord) {
         throw new NotFoundException('Video not found or access denied');
@@ -338,12 +355,25 @@ export class VideoService {
         .set({
           status: 'uploaded',
           enqueue_state: 'pending',
+          attempt: 1,
+          cycle_attempt: 1,
           duration: dto.duration || videoRecord.duration,
           storage_key: dto.storageKey,
           updated_at: new Date(),
         })
-        .where(eq(videos.id, dto.videoId))
+        .where(
+          and(
+            eq(videos.id, dto.videoId),
+            eq(videos.user_id, userId),
+            eq(videos.status, 'uploading'),
+            eq(videos.attempt, 0),
+          ),
+        )
         .returning();
+
+      if (!updatedVideo) {
+        throw new BadRequestException('Upload is no longer pending');
+      }
 
       // 6. Atomically increment playlist video count if assigned to a playlist
       if (videoRecord.playlist_id) {
@@ -363,7 +393,7 @@ export class VideoService {
     if (this.transcoderService && !result.alreadyCompleted) {
       this.transcoderService
         .enqueueTranscodeJob({
-          jobId: `vdr_job_${result.updatedVideo.id}_1`,
+          jobId: dispatchId(result.updatedVideo.id, result.updatedVideo.attempt),
           videoId: result.updatedVideo.id,
           userId: result.updatedVideo.user_id,
           storageKey: result.updatedVideo.storage_key || dto.storageKey,
@@ -372,7 +402,7 @@ export class VideoService {
           title: result.updatedVideo.title,
           slug: result.updatedVideo.slug,
           duration: result.updatedVideo.duration,
-          attempt: 1,
+          attempt: result.updatedVideo.attempt,
         })
         .catch((err: unknown) => {
           const msg = err instanceof Error ? err.message : String(err);
@@ -408,22 +438,41 @@ export class VideoService {
       );
     }
 
+    const attempt = nextAttempt(videoRecord.attempt);
+    if (attempt === null) {
+      throw new BadRequestException('No further execution identity available');
+    }
+
     const [resetVideo] = await this.db
       .update(videos)
       .set({
         status: 'uploaded',
         enqueue_state: 'pending',
-        attempt: 0,
+        attempt,
+        cycle_attempt: 1,
+        heartbeat_lease: null,
+        enqueued_at: null,
         active_job_id: null,
         last_error: null,
         updated_at: new Date(),
       })
-      .where(and(eq(videos.id, videoId), eq(videos.status, 'failed')))
+      .where(
+        and(
+          eq(videos.id, videoId),
+          eq(videos.user_id, userId),
+          eq(videos.status, 'failed'),
+          eq(videos.attempt, videoRecord.attempt),
+        ),
+      )
       .returning();
+
+    if (!resetVideo) {
+      throw new BadRequestException('Failed attempt already retried or changed');
+    }
 
     if (this.transcoderService) {
       await this.transcoderService.enqueueTranscodeJob({
-        jobId: `vdr_job_${resetVideo.id}_1`,
+        jobId: dispatchId(resetVideo.id, resetVideo.attempt),
         videoId: resetVideo.id,
         userId: resetVideo.user_id,
         storageKey: resetVideo.storage_key || '',
@@ -432,7 +481,7 @@ export class VideoService {
         title: resetVideo.title,
         slug: resetVideo.slug,
         duration: resetVideo.duration,
-        attempt: 1,
+        attempt: resetVideo.attempt,
       });
     }
 

@@ -303,11 +303,22 @@ describe('TranscoderService', () => {
       );
     });
 
+    it('rejects an earlier attempt with the same ready manifest', async () => {
+      mockDb.limit.mockResolvedValueOnce([
+        { id: videoId, status: 'ready', attempt: 4, master_m3u8_key: payloadDto.masterKey },
+      ]);
+      const signature = createValidSignature(rawPayload);
+      await expect(service.handleWebhook(signature, rawPayload, payloadDto))
+        .resolves.toMatchObject({ success: false });
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
     it('should be idempotent if video is already ready', async () => {
       mockDb.limit.mockResolvedValueOnce([
         {
           id: videoId,
           user_id: 'user_1',
+          attempt: 1,
           status: 'ready',
           master_m3u8_key: payloadDto.masterKey,
         },

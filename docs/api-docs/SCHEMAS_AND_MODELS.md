@@ -143,7 +143,7 @@ Request body for `POST /api/v1/videos/init`.
 | `includeWatermark` | `boolean` | No | Default: `false` | Custom watermark toggle |
 
 ### `CompleteVideoUploadDto`
-Request body for `POST /api/v1/videos/complete`.
+Request body for `POST /api/v1/videos/complete`. Lock admission timeout returns 503 with `ErrorResponseDto`. Recheck status before retrying. See [BUG-019](../bug-fixes/BUG-019-job-cycle.md).
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
@@ -207,7 +207,7 @@ Signed payload posted to `POST /api/v1/transcoder/webhook`.
 | `renditions` | `string[]` | Yes | Transcoded ladders (e.g. `['720p', '1080p']`) |
 | `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
-| `attempt` | `number` | Yes | Echo the dispatched positive integer. Manual retry can still reuse numbers ([F03](../v2/plans/goal-1.1.md#finding-register)). |
+| `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
 | `errorMessage` | `string` | No | Failure details if status is `'failed'` |
 
 ---

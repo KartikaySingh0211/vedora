@@ -294,9 +294,17 @@ sequenceDiagram
     end
 
     Queue->>API: POST /api/v1/videos/complete (videoId, parts with ETags)
-    API->>R2: CompleteMultipartUploadCommand
-    API->>API: Transition status to 'uploaded' & enqueue transcode job
-    API-->>Queue: Upload Complete Notification
+    API->>API: Lock owned video row for update
+    alt Admission timeout after 5 seconds
+        API-->>Queue: 503 retry later
+    else Already uploaded, processing or ready
+        API-->>Queue: 200 current video
+    else Valid uploading record
+        API->>R2: CompleteMultipartUploadCommand
+        API->>API: Commit uploaded/pending at 1/1 and count playlist once
+        API->>API: Start asynchronous dispatch after commit
+        API-->>Queue: 200 uploaded
+    end
 
     Worker->>Worker: Dequeue transcode job & probe media metadata
     Worker->>Worker: Expand quality ceiling to Adaptive Ladder (No-Upscaling)
@@ -398,7 +406,8 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. If compensation fails, the stale reservation scan checks both lists for the exact dispatch after fifteen minutes by default. It can replay missing work.
 - **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. Recovery advances expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
 - **Heartbeat & Lock Renewal**: While active, the transcoder worker periodically renews an execution lock (`vedora:transcode:lock:<videoId>`) with a 600-second TTL every 30 seconds, concurrently updating the database `heartbeat_lease`. If lock renewal fails, execution immediately halts and active FFmpeg processes are cleanly terminated.
-- **Fencing limits**. The active job ID becomes a private worker token during processing. Replacement writes recheck lease eligibility. Manual retry still resets the attempt counter, and renewal and completion predicates still differ. [F03–F07](v2/plans/goal-1.1.md#finding-register) describe remaining work.
+- **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies one execution per video. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
+- **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Renewal and finalization guards remain distinct. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
 - **Graceful Shutdown & Child Process Await**: On `SIGTERM`/`SIGINT`, workers stop polling, issue `SIGTERM` to active FFmpeg child processes, await graceful termination (10s), escalate to `SIGKILL` if necessary, purge local scratch directories, and only then safely release Redis locks.
 
 ### 7.2 Visual Proof: Worker Transcoding Execution
@@ -467,8 +476,8 @@ sequenceDiagram
     Sweeper->>Lock: GET transcode:lock:<videoId>
     Lock-->>Sweeper: null (Expired!)
 
-    alt Recovery Attempt < 3
-        Sweeper->>DB: Reserve uploaded/enqueued attempt 2 if still processing attempt 1 with expired lease
+    alt Cycle below three and identity available
+        Sweeper->>DB: Reserve uploaded/enqueued 2/2 if still processing 1/1 with expired lease
         alt Reservation won
             Sweeper->>Queue: RPUSH attempt 2 with stable ID
             alt Positive queue length
@@ -479,7 +488,7 @@ sequenceDiagram
         else Lost reservation
             Note over Sweeper: Skip replacement publication
         end
-    else Retries Exhausted (>= 3)
+    else Cycle exhausted or no identity available
         Sweeper->>DB: UPDATE video SET status = 'failed', last_error = 'Retries exhausted' WHERE id = :vid
     end
 

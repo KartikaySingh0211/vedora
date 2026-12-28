@@ -1695,3 +1695,13 @@ Local validation on an isolated archive of 6bd62d8 passed 240 backend tests in 2
 ## 2026-12-28 - Stage 2 migration of Goal 1.1 Phase A
 
 A01 migrated the reviewed dispatch implementation, tests and documentation from the verified backup to the phase worktree based on 1c78cd1. The original checkout was preserved. See [progress](v2/PROGRESS.md) for ownership and CI evidence. Independent QA passed. Fresh local checks passed 296 backend and 11 SDK tests, production builds, landing-page lint and OpenAPI regeneration. The 136 targeted cases are part of the backend total. Phase acceptance and squash merge remain pending.
+
+## 2026-12-28 - Goal 1.1 Phase B - Execution identity and completion admission
+
+- [BUG-019](bug-fixes/BUG-019-job-cycle.md) records F03, F04 and B-T2. [ADR-014](decisions/ADR-014-job-cycle.md) documents the new three-attempt cycle, preflight, producer compatibility, coordinated activation and rollback limits.
+- Drizzle migration 0007, schema and metadata add cycle_attempt. The lifecycle helper, video service and controller, transcoder service and job DTO separate dispatch identity from budget and serialize completion before storage. Updated README, architecture diagrams, API guide, callback examples and schema reference.
+- A04 reported 146 targeted and seven PostgreSQL 16.16 tests passing. The E2E config enables required Nest transforms. Storage and Redis were mocked. A05 passed review. The first full run passed 296/297. A04 corrected the exhausted-cycle fixture without changing its assertion. See [progress](v2/PROGRESS.md) for final evidence. No production migration, deployment or external producer verification.
+
+## 2026-12-29 - Phase B verification and publication gate
+
+A04 corrected B-T2 after 296/297 passed. The exhausted-cycle mock now supplies cycle_attempt 3 with its original assertions. A05 approved the correction. Final isolated regression passed 297 backend cases across 21 suites, seven additional PostgreSQL 16.16 tests, and the Nest build. Generated OpenAPI was unchanged on rerun. SDK compilation, 11 SDK tests, dashboard build, landing lint and build passed. The separate test-inclusive type check still reports the ten baseline diagnostics under A-T1. The dedicated database suite ran locally with simulated Redis and storage. Standard CI does not invoke it. See [the migration and cutover procedure](decisions/ADR-014-job-cycle.md#rollout). Publication is authorized. Merge, deployment and Phase C are pending separate approval.

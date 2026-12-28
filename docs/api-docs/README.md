@@ -318,7 +318,12 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
     ]
   }
   ```
-- **Response**: `200 OK` — [`VideoResponseDto`](services/src/modules/videos/dto/video-response.dto.ts#L46-L173) (status transitions to `"uploaded"`, transcode job enqueued).
+- **200 OK** returns the video after completion. Dispatch starts asynchronously after commit. Repeating completion for an uploaded, processing or ready video returns its current state without repeating storage or playlist accounting.
+- **503 Service Unavailable** means this request timed out waiting for the video row lock. Refresh status and retry completion later with backoff. The five-second limit covers lock acquisition only. A concurrent request may still be finalizing storage.
+
+#### `POST /api/v1/videos/:id/retry`
+
+The owner may retry a failed video. A 200 response returns the reserved video with queue delivery potentially pending. A 400 indicates an ineligible state, a changed attempt including a concurrent retry winner, or exhausted identity space. Refresh status before taking further action. A missing or foreign video yields 404. [ADR-014](../decisions/ADR-014-job-cycle.md) explains why a new processing cycle can begin above attempt three.
 
 #### `GET /api/v1/videos`
 - **Summary**: List all videos for authenticated caller.
@@ -380,6 +385,7 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
     "totalDuration": 120,
     "renditions": ["720p", "1080p"],
     "transcodedSize": 142606336,
+    "attempt": 4,
     "status": "completed"
   }
   ```
@@ -387,9 +393,11 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
   ```json
   {
     "success": true,
-    "message": "Webhook processed successfully"
+    "message": "Video marked ready"
   }
   ```
+
+Echo the exact dispatched `attempt` including values above three. Inspect `success` even on HTTP 200. See [callback behavior](WEBHOOKS_AND_EVENTS.md#response).
 
 #### `POST /api/v1/transcoder/process/:videoId`
 - **Auth**: Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts).
