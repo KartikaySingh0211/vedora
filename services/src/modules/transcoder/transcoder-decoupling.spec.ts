@@ -1,4 +1,5 @@
 import { Test, TestingModule } from '@nestjs/testing';
+import { PgDialect } from 'drizzle-orm/pg-core';
 import { BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { TranscoderService, QUEUE_KEY, PROCESSING_QUEUE_KEY } from './transcoder.service';
@@ -261,6 +262,403 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           active_job_id: null,
         }),
       );
+    });
+  });
+
+  describe('Goal 1.1 A: confirmed delivery', () => {
+    const row = {
+      id: 'vid-a',
+      user_id: 'owner',
+      status: 'uploaded',
+      enqueue_state: 'pending',
+      storage_key: 'custom/source.mp4',
+      bucket_id: 'archive',
+      resolutions: ['480p'],
+      title: 'Stored title',
+      slug: 'stored-slug',
+      duration: 32,
+      attempt: 1,
+    };
+    const job = {
+      videoId: row.id,
+      userId: row.user_id,
+      storageKey: row.storage_key,
+      bucketId: row.bucket_id,
+      resolutions: row.resolutions,
+      title: row.title,
+      slug: row.slug,
+      duration: row.duration,
+      attempt: 1,
+      jobId: 'vdr_job_vid-a_1',
+    };
+    const raw = JSON.stringify(job);
+    const queued = {
+      ...row,
+      enqueue_state: 'enqueued',
+      active_job_id: job.jobId,
+    };
+    const processing = {
+      ...row,
+      status: 'processing',
+      enqueue_state: 'processing',
+      heartbeat_lease: new Date(0),
+      active_job_id: 'expired-worker',
+    };
+    const manual = () =>
+      transcoderService.enqueueManualTranscode(row.id, row.user_id);
+
+    beforeEach(() => {
+      process.env.APP_ROLE = 'api'; // keep background polling out of handoff checks
+    });
+
+    // Inspect parameter bindings too: mocked .returning() alone accepts any WHERE.
+    function expectGuard(
+      index: number,
+      fields: Record<string, string | number>,
+    ) {
+      const [condition] = mockDb.where.mock.calls[index];
+      const { sql, params } = new PgDialect().sqlToQuery(condition);
+      expect(sql).not.toMatch(/\bor\b/i);
+      for (const [name, expected] of Object.entries(fields)) {
+        const binding = sql.match(new RegExp(`"${name}" = \\$([0-9]+)`));
+        expect(binding).not.toBeNull();
+        expect(params[Number(binding![1]) - 1]).toBe(expected);
+      }
+    }
+
+    it('reserves the owner’s uploaded pending attempt and dispatches stored metadata', async () => {
+      mockDb.limit.mockResolvedValueOnce([{ ...row, attempt: 2 }]);
+      mockRedis.rpush.mockResolvedValueOnce(4);
+      await expect(manual()).resolves.toBeUndefined();
+      expectGuard(0, { id: row.id, user_id: row.user_id });
+      expectGuard(1, {
+        id: row.id,
+        user_id: row.user_id,
+        status: 'uploaded',
+        enqueue_state: 'pending',
+        storage_key: row.storage_key,
+        attempt: 2,
+      });
+      expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+      expect(mockRedis.rpush.mock.calls[0][0]).toBe(QUEUE_KEY);
+      expect(JSON.parse(mockRedis.rpush.mock.calls[0][1])).toEqual({
+        ...job,
+        attempt: 2,
+        jobId: 'vdr_job_vid-a_2',
+      });
+    });
+
+    it.each([
+      ['missing', [], 404],
+      ['foreign', [{ ...row, user_id: 'other' }], 404],
+      ['missing source', [{ ...row, storage_key: null }], 409],
+      ['uploading', [{ ...row, status: 'uploading' }], 409],
+      ['ready', [{ ...row, status: 'ready' }], 409],
+      ['failed', [{ ...row, status: 'failed' }], 409],
+      [
+        'live worker',
+        [
+          {
+            ...processing,
+            heartbeat_lease: new Date(Date.now() + 60000),
+            enqueued_at: new Date(0),
+          },
+        ],
+        409,
+      ],
+    ])('rejects %s without mutation', async (_label, rows, status) => {
+      mockDb.limit.mockResolvedValueOnce(rows);
+      await expect(manual()).rejects.toMatchObject({ status });
+      expectGuard(0, { id: row.id, user_id: row.user_id });
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('uses the stored UUID for dispatch and duplicate lookup with an uppercase route', async () => {
+      const id = '3fa85f64-5717-4562-b3fc-2c963f66afa6';
+      const jobId = `vdr_job_${id}_1`;
+      const submit = () =>
+        transcoderService.enqueueManualTranscode(id.toUpperCase(), row.user_id);
+      mockDb.limit
+        .mockResolvedValueOnce([{ ...row, id }])
+        .mockResolvedValueOnce([{ ...queued, id, active_job_id: jobId }]);
+      mockDb.returning.mockResolvedValueOnce([{ id, attempt: 1 }]);
+      await expect(submit()).resolves.toBeUndefined();
+      const payload = mockRedis.rpush.mock.calls[0][1];
+      expect(JSON.parse(payload)).toEqual({ ...job, videoId: id, jobId });
+      expect(mockDb.set).toHaveBeenCalledWith(
+        expect.objectContaining({ active_job_id: jobId }),
+      );
+      mockRedis.lrange.mockResolvedValueOnce([payload]);
+      await expect(submit()).resolves.toBeUndefined();
+      expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+      expect(mockDb.update).toHaveBeenCalledTimes(1);
+    });
+
+    it('reports 503 even if the pending rollback fails after an unconfirmed push', async () => {
+      mockDb.limit.mockResolvedValueOnce([row]);
+      mockRedis.rpush.mockResolvedValueOnce(0);
+      mockDb.where
+        .mockReturnValueOnce(mockDb) // lookup
+        .mockReturnValueOnce(mockDb) // reserve
+        .mockRejectedValueOnce(new Error('rollback unavailable'));
+      await expect(manual()).rejects.toMatchObject({ status: 503 });
+      expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+      expect(mockDb.set).toHaveBeenLastCalledWith(
+        expect.objectContaining({ enqueue_state: 'pending', active_job_id: null }),
+      );
+      expectGuard(2, { id: row.id, active_job_id: job.jobId, attempt: 1 });
+    });
+
+    it('acknowledges the current dispatch in the main queue', async () => {
+      mockDb.limit.mockResolvedValueOnce([queued]);
+      mockRedis.lrange.mockResolvedValueOnce([raw]);
+      await expect(manual()).resolves.toBeUndefined();
+      expect(mockRedis.lrange).toHaveBeenCalledWith(QUEUE_KEY, 0, -1);
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('does not acknowledge a stranded processing copy as a queued delivery', async () => {
+      mockDb.limit.mockResolvedValueOnce([queued]);
+      mockRedis.lrange.mockImplementation(async (list: string) =>
+        list === PROCESSING_QUEUE_KEY ? [raw] : [],
+      );
+      await expect(manual()).rejects.toMatchObject({ status: 503 });
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('rechecks a lost reservation without publishing the winner twice', async () => {
+      mockDb.limit.mockResolvedValueOnce([row]).mockResolvedValueOnce([queued]);
+      mockDb.returning.mockResolvedValueOnce([]);
+      mockRedis.lrange.mockResolvedValueOnce([raw]);
+      await expect(manual()).resolves.toBeUndefined();
+      expectGuard(2, { id: row.id, user_id: row.user_id });
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('rejects unconfirmed dispatch despite unrelated, stale or malformed entries', async () => {
+      mockDb.limit.mockResolvedValueOnce([queued]);
+      mockRedis.lrange.mockResolvedValue([
+        '{',
+        JSON.stringify({ ...job, jobId: 'old-id' }),
+        JSON.stringify({ ...job, attempt: 2 }),
+        JSON.stringify({ ...job, videoId: 'other' }),
+      ]);
+      await expect(manual()).rejects.toMatchObject({ status: 503 });
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
+    function processingEntry(video: object, payload = raw) {
+      mockRedis.lrange.mockResolvedValueOnce([payload]);
+      mockDb.limit
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([video]);
+    }
+
+    it('preserves a live worker even when Redis reports no lock', async () => {
+      processingEntry({
+        ...processing,
+        heartbeat_lease: new Date(Date.now() + 60000),
+      });
+      await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedis.lrem).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('retains the processing copy if a renewal wins the race against recovery', async () => {
+      processingEntry(processing);
+      mockDb.returning.mockResolvedValueOnce([]);
+      mockDb.limit.mockResolvedValueOnce([
+        { ...processing, heartbeat_lease: new Date(Date.now() + 60000) },
+      ]);
+      await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockDb.returning).toHaveBeenCalledTimes(1);
+      expect(mockDb.limit).toHaveBeenCalledTimes(5);
+      expect(mockRedis.lrem).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('retains the last processing copy when durable terminal failure is fenced out', async () => {
+      processingEntry(
+        { ...processing, attempt: 3 },
+        JSON.stringify({ ...job, attempt: 3, jobId: 'vdr_job_vid-a_3' }),
+      );
+      mockDb.returning.mockResolvedValueOnce([]);
+      await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockDb.set).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'failed' }),
+      );
+      expect(mockRedis.lrem).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
+    });
+
+    it('waits for RPUSH resolution before acknowledging a processing copy', async () => {
+      processingEntry(processing);
+      let resolvePush!: (length: number) => void;
+      const pendingPush = new Promise<number>((resolve) => {
+        resolvePush = resolve;
+      });
+      mockRedis.rpush.mockReturnValueOnce(pendingPush);
+      const sweep = transcoderService.recoverStuckJobs();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+      expect(mockRedis.lrem).not.toHaveBeenCalled();
+      resolvePush(1);
+      await expect(sweep).resolves.toEqual([row.id]);
+      expectHandoff(true);
+    });
+
+    const outcomes = ['disconnected', 'zero', 'rejected', 'positive'] as const;
+    function simulatePush(outcome: (typeof outcomes)[number]) {
+      if (outcome === 'disconnected') {
+        // Exercise the adapter's real disconnected branch without starting a client.
+        const offline = new RedisService(new ConfigService());
+        mockRedis.rpush.mockImplementationOnce(offline.rpush.bind(offline));
+      } else if (outcome === 'rejected') {
+        mockRedis.rpush.mockRejectedValueOnce(new Error('connection lost'));
+      } else {
+        mockRedis.rpush.mockResolvedValueOnce(outcome === 'positive' ? 2 : 0);
+      }
+    }
+
+    describe.each(outcomes)('RPUSH %s', (outcome) => {
+      const confirmed = outcome === 'positive';
+      beforeEach(() => simulatePush(outcome));
+
+      it('reports initial dispatch accurately and fences rollback', async () => {
+        await expect(transcoderService.enqueueTranscodeJob(job)).resolves.toBe(
+          confirmed,
+        );
+        expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+        if (!confirmed) {
+          expect(mockDb.set).toHaveBeenLastCalledWith(
+            expect.objectContaining({
+              enqueue_state: 'pending',
+              active_job_id: null,
+            }),
+          );
+          expectGuard(1, {
+            id: row.id,
+            status: 'uploaded',
+            enqueue_state: 'enqueued',
+            active_job_id: job.jobId,
+            attempt: 1,
+          });
+        }
+      });
+
+      it('accepts manual delivery only after confirmation', async () => {
+        mockDb.limit.mockResolvedValueOnce([{ ...row, attempt: 0 }]);
+        if (confirmed) await expect(manual()).resolves.toBeUndefined();
+        else await expect(manual()).rejects.toMatchObject({ status: 503 });
+        expect(mockRedis.rpush).toHaveBeenCalledWith(
+          QUEUE_KEY,
+          expect.any(String),
+        );
+      });
+
+      it('retains the original shutdown payload until delivery succeeds', async () => {
+        mockRedis.rpoplpush.mockResolvedValueOnce(raw);
+        jest
+          .spyOn(transcoderService, 'executeTranscoding')
+          .mockImplementationOnce(async () => {
+            await transcoderService.shutdown('SIGTERM');
+            throw new Error('interrupted');
+          });
+        await transcoderService.processNextJob();
+        expect(mockRedis.rpush).toHaveBeenCalledWith(QUEUE_KEY, raw);
+        expectHandoff(confirmed);
+      });
+
+      it('replays a stranded shutdown copy without consuming a fourth attempt', async () => {
+        const last = JSON.stringify({
+          ...job,
+          jobId: 'vdr_job_vid-a_3',
+          attempt: 3,
+        });
+        processingEntry(
+          { ...queued, attempt: 3, active_job_id: 'vdr_job_vid-a_3' },
+          last,
+        );
+        await expect(transcoderService.recoverStuckJobs()).resolves.toEqual(
+          confirmed ? [row.id] : [],
+        );
+        expect(mockDb.update).not.toHaveBeenCalled();
+        expect(mockRedis.rpush).toHaveBeenCalledWith(QUEUE_KEY, last);
+        expectHandoff(confirmed, last);
+      });
+
+      it.each(['stale', 'pending', 'expired', 'interrupted'])(
+        'handles %s recovery',
+        async (source) => {
+          mockDb.limit
+            .mockResolvedValueOnce(source === 'stale' ? [queued] : [])
+            .mockResolvedValueOnce(
+              source === 'pending' ? [{ ...row, attempt: 3 }] : [],
+            )
+            .mockResolvedValueOnce(source === 'expired' ? [processing] : []);
+          if (source === 'interrupted') {
+            mockRedis.lrange.mockResolvedValueOnce([raw]);
+            mockDb.limit.mockResolvedValueOnce([processing]);
+          }
+          const recovered = await transcoderService.recoverStuckJobs();
+          expect(recovered).toEqual(confirmed ? [row.id] : []);
+          expect(mockRedis.rpush).toHaveBeenCalledTimes(1);
+          const attempt = source === 'pending' ? 3 : source === 'stale' ? 1 : 2;
+          expect(JSON.parse(mockRedis.rpush.mock.calls[0][1])).toMatchObject({
+            videoId: row.id,
+            jobId: `vdr_job_vid-a_${attempt}`,
+            attempt,
+          });
+          expect(mockDb.returning.mock.invocationCallOrder[0]).toBeLessThan(
+            mockRedis.rpush.mock.invocationCallOrder[0],
+          );
+          if (attempt === 2) {
+            expect(mockDb.set).toHaveBeenCalledWith(
+              expect.objectContaining({
+                status: 'uploaded',
+                enqueue_state: 'enqueued',
+                attempt: 2,
+                active_job_id: 'vdr_job_vid-a_2',
+              }),
+            );
+          }
+          if (source === 'interrupted') expectHandoff(confirmed);
+        },
+      );
+    });
+
+    function expectHandoff(confirmed: boolean, payload = raw) {
+      if (!confirmed) {
+        expect(mockRedis.lrem).not.toHaveBeenCalled();
+        return;
+      }
+      expect(mockRedis.lrem).toHaveBeenCalledWith(
+        PROCESSING_QUEUE_KEY,
+        1,
+        payload,
+      );
+      expect(mockRedis.rpush.mock.invocationCallOrder[0]).toBeLessThan(
+        mockRedis.lrem.mock.invocationCallOrder[0],
+      );
+    }
+
+    it('keeps the processing entry on a database error during recovery', async () => {
+      mockRedis.lrange.mockResolvedValueOnce([raw]);
+      mockDb.limit
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockResolvedValueOnce([])
+        .mockRejectedValueOnce(new Error('database offline'));
+      await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockRedis.lrem).not.toHaveBeenCalled();
+      expect(mockRedis.rpush).not.toHaveBeenCalled();
     });
   });
 
@@ -1094,7 +1492,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         .mockResolvedValueOnce([]) // Step 1
         .mockResolvedValueOnce([]) // Step 2
         .mockResolvedValueOnce([]) // Step 3
-        .mockResolvedValueOnce([{ status: 'processing', attempt: 1 }]); // Step 4 select video
+        .mockResolvedValueOnce([{ status: 'processing', attempt: 1 }]) // Step 4 select video
+        .mockResolvedValueOnce([{ status: 'uploaded', attempt: 2 }]); // winner advanced
 
       mockRedis.lrange
         .mockResolvedValueOnce([rawJob]); // Step 4 inFlight

@@ -10,7 +10,7 @@
 [![PostgreSQL](https://img.shields.io/badge/PostgreSQL-Neon%20Serverless-4169E1?logo=postgresql&logoColor=white)](https://neon.tech)
 [![Drizzle ORM](https://img.shields.io/badge/Drizzle_ORM-0.45-C5F74F?logo=drizzle&logoColor=black)](https://orm.drizzle.team)
 [![Redis](https://img.shields.io/badge/Redis-7%20Alpine-DC382D?logo=redis&logoColor=white)](https://redis.io)
-[![Unit & Integration Tests](https://img.shields.io/badge/Unit%20%26%20Integration-251%20passing%20(25%20suites)-brightgreen)](#-testing--verification)
+[![Unit & Integration Tests](https://img.shields.io/badge/Unit%20%26%20Integration-verification-blue)](#-testing--verification)
 [![E2E Tests](https://img.shields.io/badge/Playwright%20E2E-6%20passing%20(3%20suites)-blue)](#-testing--verification)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -262,7 +262,7 @@ Once the backend is running (via Docker or Node), open the interactive Swagger U
 Run tests, typechecks, and builds across all workspaces:
 
 ```bash
-# 1. Backend unit & integration test suite (240 tests across 20 suites)
+# 1. Backend unit & integration test suite
 cd services
 npm test
 
@@ -305,7 +305,8 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-009](docs/decisions/ADR-009-segment-level-analytics-and-pseudonymous-telemetry.md)** | Playback Telemetry Ingestion | Ingests 10-second segment heartbeat pings, pseudonymizes client IP with HMAC-SHA256, buffers in Redis, and batches into PostgreSQL. |
 | **[ADR-010](docs/decisions/ADR-010-subscription-billing-and-usage-accounting.md)** | Open-Source Safeguards & De-Monetization | Completely removed proprietary Stripe billing and paid tiers in favor of 100% open-source architecture with technical ingestion safeguards (10 GiB single file, 500 GiB user capacity, 1080p open to all). |
 | **[ADR-011](docs/decisions/ADR-011-safe-modularity-and-frontend-reusability.md)** | Frontend Reusability & Embed Player | Encapsulates video streaming into a reusable `<VedoraPlayer />` and `<EmbedVideoModal />` with HLS.js adaptive streaming and native HTML5 fallback. |
-| **[ADR-012](docs/decisions/ADR-012-worker-process-decoupling.md)** | Headless Worker Decoupling & Database Fencing | Decouples video ingestion (`APP_ROLE=api`) from transcoding execution (`APP_ROLE=worker`), introduces monotonic database fencing (`WHERE attempt = :attempt`), durable Redis queue options, and safe child process termination. |
+| **[ADR-012](docs/decisions/ADR-012-worker-process-decoupling.md)** | Headless Worker Decoupling & Database Fencing | Separates ingestion and worker roles and introduces attempt checks, durable queue options and child process termination. |
+| **[ADR-013](docs/decisions/ADR-013-transcode-dispatch.md)** | Confirmed dispatch | Manual processing checks ownership and delivery. Clients must handle [404, 409 and 503](docs/api-docs/README.md#manual-dispatch-outcomes). |
 
 ---
 
@@ -330,7 +331,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 5. **Privacy-Preserving Telemetry**: Raw IP addresses are never persisted in analytics records; pseudonymized HMAC hashes are generated with server-side secrets.
 6. **Cryptographic Webhook Signatures**: Transcoding completion webhooks require verified HMAC-SHA256 signatures before executing state transitions.
 7. **Server-Authoritative Technical Safeguards**: Ingestion safeguards enforce 10 GiB single-file limits and 500 GiB per-user storage capacity defaults (configurable via `MAX_USER_STORAGE_CAP_BYTES`) with atomic PostgreSQL advisory locks; 1080p encoding is available to all users.
-8. **Resilient Queue Processing & Crash Recovery**: Atomic job claiming (`RPOPLPUSH`) with processing queue tracking (`vedora:transcode:processing`), heartbeat lock renewal, and stale job recovery for worker crashes with at-least-once delivery guarantees.
+8. **Resilient Queue Processing & Crash Recovery**: Workers move jobs atomically into a processing list, renew locks and reconcile interrupted handoffs. [BUG-018](docs/bug-fixes/BUG-018-transcode-dispatch.md) explains uncertain delivery and remaining recovery risks.
 
 ---
 

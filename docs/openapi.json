@@ -1601,7 +1601,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Transcoding job enqueued in background processing queue",
+            "description": "Current dispatch confirmed, including an already queued attempt",
             "content": {
               "application/json": {
                 "schema": {
@@ -1622,6 +1622,26 @@
           },
           "404": {
             "description": "Video record not found or not owned by user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Video is not eligible for dispatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Queue delivery could not be confirmed",
             "content": {
               "application/json": {
                 "schema": {

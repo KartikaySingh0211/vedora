@@ -15,4 +15,4 @@ After auditing a goal, create goal-X.Y.md here and link it below. Follow the roo
 
 ## Plan index
 
-No goal plans integrated on this branch.
+- [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 Phase A awaits acceptance

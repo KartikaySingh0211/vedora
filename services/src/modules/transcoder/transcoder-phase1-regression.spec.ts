@@ -433,6 +433,17 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
   });
 
   describe('Task 1.4: Queue Processing & Stuck-Job Recovery', () => {
+    function mockProcessingAttempt(id: string, attempt: number) {
+      mockDb.limit
+        .mockResolvedValueOnce([]) // stale dispatches
+        .mockResolvedValueOnce([]) // stranded uploads
+        .mockResolvedValueOnce([]) // expired lease scan
+        .mockResolvedValueOnce([
+          { id, status: 'processing', enqueue_state: 'processing', attempt, heartbeat_lease: null },
+        ]);
+      mockDb.returning.mockResolvedValueOnce([{ id }]);
+    }
+
     it('should re-enqueue interrupted job when lock has expired and attempts < 3', async () => {
       const strandedJob = {
         videoId: 'stranded-video-1',
@@ -440,6 +451,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         resolutions: ['720p'],
         storageKey: 'key-1',
       };
+      mockProcessingAttempt(strandedJob.videoId, strandedJob.attempts);
       mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(strandedJob)]);
       mockRedisService.get.mockResolvedValueOnce(null); // No active lock
 
@@ -464,6 +476,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         resolutions: ['720p'],
         storageKey: 'key-1',
       };
+      mockProcessingAttempt(maxRetriedJob.videoId, maxRetriedJob.attempts);
       mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(maxRetriedJob)]);
       mockRedisService.get.mockResolvedValueOnce(null); // No active lock
 
@@ -473,8 +486,26 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
+          attempt: 3,
         }),
       );
+    });
+
+    it('does not exhaust a current attempt based on a mismatched legacy queue entry', async () => {
+      const job = {
+        videoId: 'mismatched-video',
+        attempts: 3,
+        resolutions: ['720p'],
+        storageKey: 'key-1',
+      };
+      mockProcessingAttempt(job.videoId, 1);
+      mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(job)]);
+      mockRedisService.get.mockResolvedValueOnce(null);
+
+      await expect(service.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+      expect(mockRedisService.lrem).not.toHaveBeenCalled();
     });
   });
 });

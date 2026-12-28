@@ -190,7 +190,11 @@ Response for multipart chunk uploads (`ALL /api/v1/storage/mock-upload`).
 
 ## 7. Transcoding Engine Models
 
-Defined in [`services/src/modules/transcoder/dto/`](services/src/modules/transcoder/dto/).
+Defined in [`services/src/modules/transcoder/dto/`](../../services/src/modules/transcoder/dto/).
+
+### TranscoderProcessResponseDto
+
+`POST /api/v1/transcoder/process/:videoId` preserves the 202 body with required fields `status` (literal `enqueued`) and `videoId` (requested UUID). Acceptance confirms dispatch only. The server uses the stored UUID internally. Missing or foreign videos return 404, ineligible videos 409 and unconfirmed publication 503. These errors use the documented `ErrorResponseDto`. See [manual dispatch outcomes](README.md#manual-dispatch-outcomes) and [ADR-013](../decisions/ADR-013-transcode-dispatch.md).
 
 ### `TranscoderWebhookDto`
 Signed payload posted to `POST /api/v1/transcoder/webhook`.
@@ -203,7 +207,7 @@ Signed payload posted to `POST /api/v1/transcoder/webhook`.
 | `renditions` | `string[]` | Yes | Transcoded ladders (e.g. `['720p', '1080p']`) |
 | `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
-| `attempt` | `number` | Yes | Monotonic execution attempt number (>= 1) |
+| `attempt` | `number` | Yes | Echo the dispatched positive integer. Manual retry can still reuse numbers ([F03](../v2/plans/goal-1.1.md#finding-register)). |
 | `errorMessage` | `string` | No | Failure details if status is `'failed'` |
 
 ---
