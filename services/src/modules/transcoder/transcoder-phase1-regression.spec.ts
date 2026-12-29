@@ -41,11 +41,15 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       returning: jest.fn().mockResolvedValue([
         {
           id: videoId,
+          storageKey: 'videos/vid-1/source.mp4',
+          resolutions: ['720p'],
+          duration: 30,
           attempt: 1,
         },
       ]),
       select: jest.fn().mockReturnThis(),
       from: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       limit: jest.fn().mockImplementation((n?: number) => {
         if (n === 1) {
           return Promise.resolve([
@@ -442,7 +446,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         .mockResolvedValueOnce([]) // stranded uploads
         .mockResolvedValueOnce([]) // expired lease scan
         .mockResolvedValueOnce([
-          { id, status: 'processing', enqueue_state: 'processing', attempt, cycle_attempt: attempt, heartbeat_lease: null },
+          { id, storage_key: 'key-1', resolutions: ['720p'], status: 'processing', enqueue_state: 'processing', attempt, cycle_attempt: attempt, heartbeat_lease: new Date(0) },
         ]);
       mockDb.returning.mockResolvedValueOnce([{ id }]);
     }

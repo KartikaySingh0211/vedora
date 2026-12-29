@@ -309,6 +309,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-013](docs/decisions/ADR-013-transcode-dispatch.md)** | Confirmed dispatch | Manual processing checks ownership and delivery. Clients must handle [404, 409 and 503](docs/api-docs/README.md#manual-dispatch-outcomes). |
 | **[ADR-014](docs/decisions/ADR-014-job-cycle.md)** | Transcode identity and upload serialization | Manual retries advance execution identity. Before activation, [preflight migration 0007](docs/decisions/ADR-014-job-cycle.md#rollout) and verify callback producers echo attempts above three. |
 | **[ADR-015](docs/decisions/ADR-015-lease-ownership.md)** | Worker ownership and signed results | Verify exact job IDs and account for lease expiry. See [BUG-020](docs/bug-fixes/BUG-020-lease-ownership.md). |
+| **[ADR-016](docs/decisions/ADR-016-dispatch-recovery.md)** | Interrupted dispatch recovery | Match exact deliveries, replay guarded reservations and use stored media fields. |
 
 ---
 
@@ -333,7 +334,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 5. **Privacy-Preserving Telemetry**: Raw IP addresses are never persisted in analytics records; pseudonymized HMAC hashes are generated with server-side secrets.
 6. **Cryptographic Webhook Signatures**: Transcoding completion webhooks require verified HMAC-SHA256 signatures before executing state transitions.
 7. **Server-Authoritative Technical Safeguards**: Ingestion safeguards enforce 10 GiB single-file limits and 500 GiB per-user storage capacity defaults (configurable via `MAX_USER_STORAGE_CAP_BYTES`) with atomic PostgreSQL advisory locks; 1080p encoding is available to all users.
-8. **Resilient Queue Processing & Crash Recovery**: Workers move jobs atomically into a processing list, renew locks and reconcile interrupted handoffs. [BUG-018](docs/bug-fixes/BUG-018-transcode-dispatch.md) explains uncertain delivery and remaining recovery risks.
+8. **Resilient Queue Processing & Crash Recovery**: Workers move jobs atomically into a processing list, renew locks and reconcile interrupted handoffs. [BUG-021](docs/bug-fixes/BUG-021-dispatch-recovery.md) explains how to verify recovery with PostgreSQL and Redis.
 
 ---
 

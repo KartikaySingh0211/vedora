@@ -403,7 +403,7 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Delivery model**. Workers atomically move a payload from `vedora:transcode:queue` to `vedora:transcode:processing` with RPOPLPUSH. PostgreSQL and Redis commit separately. Recovery targets at-least-once delivery and duplicates remain possible. See [ADR-013](decisions/ADR-013-transcode-dispatch.md) and [BUG-018](bug-fixes/BUG-018-transcode-dispatch.md).
 - **Manual dispatch**. The API loads the owned record and reserves uploaded/pending rows under owner, source and attempt guards. A positive integer RPUSH or a main-queue match on stored video UUID, job ID and attempt confirms delivery. A processing-only copy can be stranded. [HTTP 503](api-docs/README.md#manual-dispatch-outcomes) means the outcome is uncertain.
 - **Redis Queue Durability**: Redis instances are configured with `--maxmemory-policy noeviction` (preventing silent drop of transcode queue items under memory pressure) and `--appendonly yes` (AOF persistence alongside periodic RDB snapshots).
-- **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. If compensation fails, the stale reservation scan checks both lists for the exact dispatch after fifteen minutes by default. It can replay missing work.
+- **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. After fifteen minutes by default, the stale reservation scan checks valid main-queue deliveries, including the exact attempt and stable ID. It pages through 50 rows at a time. A processing copy alone cannot suppress replay. See [ADR-016](decisions/ADR-016-dispatch-recovery.md) and [BUG-021](bug-fixes/BUG-021-dispatch-recovery.md).
 - **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. Recovery advances expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
 - **Heartbeat and ownership**. A 30-second heartbeat extends the 60-second database lease and any acquired 600-second Redis lock. Database renewal continues during degraded acquisition. Uploads require Redis ownership. Renewal, shutdown release and terminal worker writes require the current token, attempt, both processing states and a live lease. [ADR-015](decisions/ADR-015-lease-ownership.md) and [BUG-020](bug-fixes/BUG-020-lease-ownership.md) cover expiry and cleanup.
 - **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies one execution per video. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
@@ -439,7 +439,7 @@ flowchart TD
         R2Storage[Cloudflare R2 Object Storage]
 
         Worker -->|4. Atomic RPOPLPUSH| APIQueue
-        Worker -->|5. Fenced Claim (attempt=1)| APIDB
+        Worker -->|5. Claim current attempt and load stored media fields| APIDB
         Worker -->|6. Spawn FFmpeg & Track PID| FFmpegProc
         FFmpegProc -->|7. Write HLS Chunks| ScratchDir
         Worker -->|8. Upload Variants & Master Manifest| R2Storage
@@ -465,6 +465,7 @@ sequenceDiagram
     Worker->>Lock: SETNX transcode:lock:<videoId> (TTL: 600s, Token: UUID)
     Worker->>DB: Claim uploaded/enqueued 1 with matching dispatch ID and no lease
 
+    DB-->>Worker: Stored source, resolutions and duration on successful claim
     Note over Worker: Phase 2: Worker Crash / GC Pause Incident
     Worker->>Worker: FFmpeg child process begins transcode...
     Note over Worker: Worker 1 crashes or network partition occurs!
@@ -484,6 +485,13 @@ sequenceDiagram
                 Note over Queue: Attempt 2 available for claim
             else Unconfirmed
                 Note over DB: Reservation remains eligible for stale dispatch reconciliation
+                Sweeper->>Queue: After threshold, check exact delivery in main queue
+                alt Missing delivery
+                    Sweeper->>DB: Verify dispatch, lease eligibility, age and row version
+                    opt Reservation still current
+                        Sweeper->>Queue: Replay attempt 2 without incrementing counters
+                    end
+                end
             end
         else Lost reservation
             Note over Sweeper: Skip replacement publication

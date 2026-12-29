@@ -21,7 +21,7 @@ describe('Goal 1.1 C worker ownership', () => {
       update: jest.fn().mockReturnThis(),
       set: jest.fn().mockReturnThis(),
       where: jest.fn().mockReturnThis(),
-      returning: jest.fn().mockResolvedValue([{ id: job.videoId }]),
+      returning: jest.fn().mockResolvedValue([{ id: job.videoId, storageKey: job.storageKey, resolutions: job.resolutions, duration: 10 }]),
     };
     const redis = {
       setnxWithExpiry: jest.fn().mockResolvedValue(true),
@@ -106,7 +106,7 @@ describe('Goal 1.1 C worker ownership', () => {
   it('does not publish a shutdown handoff when release loses ownership', async () => {
     const { worker, db, redis, storage } = setup();
     db.returning
-      .mockResolvedValueOnce([{ id: job.videoId }])
+      .mockResolvedValueOnce([{ id: job.videoId, storageKey: job.storageKey, resolutions: job.resolutions, duration: 10 }])
       .mockResolvedValueOnce([]);
     storage.downloadObjectToFile.mockImplementationOnce(async () => {
       await worker.shutdown('SIGTERM');

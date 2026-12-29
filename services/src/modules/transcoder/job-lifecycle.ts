@@ -1,3 +1,4 @@
+import type { TranscodeJobData } from './dto/transcode-job.dto';
 import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import { videos } from '../../database/schema';
 
@@ -108,4 +109,51 @@ export function terminalFields(
     last_error: error,
     updated_at: sql`clock_timestamp()`,
   };
+}
+
+// Legacy attempts-only deliveries may identify expired work, but cannot
+// prove publication or grant a claim without the stable dispatch ID.
+export function parseDelivery(raw: string, allowLegacyHint = false) {
+  try {
+    const job = JSON.parse(raw) as TranscodeJobData;
+    const attempt = job.attempt ?? job.attempts;
+    if (
+      !attempt ||
+      !Number.isInteger(attempt) ||
+      attempt < 1 ||
+      attempt > MAX_ATTEMPT ||
+      typeof job.videoId !== 'string' ||
+      !job.videoId.trim() ||
+      typeof job.storageKey !== 'string' ||
+      !job.storageKey.trim() ||
+      !Array.isArray(job.resolutions) ||
+      !job.resolutions.every((value) => typeof value === 'string') ||
+      (job.attempts !== undefined && job.attempts !== attempt)
+    )
+      return null;
+    const hint =
+      allowLegacyHint && job.attempt === undefined && job.jobId === undefined;
+    if (!hint && job.jobId !== dispatchId(job.videoId, attempt)) return null;
+    return { ...job, attempt };
+  } catch {
+    return null;
+  }
+}
+
+export function replayGuard(
+  row: typeof videos.$inferSelect & { revision: string },
+) {
+  return and(
+    eq(videos.id, row.id),
+    eq(videos.status, row.status),
+    eq(videos.enqueue_state, 'enqueued'),
+    eq(videos.active_job_id, dispatchId(row.id, row.attempt)),
+    eq(videos.attempt, row.attempt),
+    eq(videos.cycle_attempt, row.cycle_attempt),
+    or(
+      isNull(videos.heartbeat_lease),
+      lte(videos.heartbeat_lease, sql`clock_timestamp()`),
+    ),
+    sql`xmin::text = ${row.revision}`,
+  );
 }

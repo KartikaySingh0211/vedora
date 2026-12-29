@@ -1,6 +1,6 @@
 # BUG-020 - Stale transcode ownership and terminal writes
 
-2026-12-29 - Backend / transcoder - High - Phase C verification passed, acceptance pending
+2026-12-29 - Backend / transcoder - High - Phase C integrated in PR #5. See [BUG-021](BUG-021-dispatch-recovery.md) for subsequent recovery checks.
 
 ## Symptoms and evidence
 

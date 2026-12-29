@@ -15,4 +15,4 @@ After auditing a goal, create goal-X.Y.md here and link it below. Follow the roo
 
 ## Plan index
 
-- [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 Phases A and B complete, Phase C awaits acceptance
+- [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 Phases A through C complete, Phase D awaits acceptance
