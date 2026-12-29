@@ -22,7 +22,13 @@ import { migrate } from 'drizzle-orm/node-postgres/migrator';
 import { Pool } from 'pg';
 import * as schema from '../src/database/schema';
 import { VideoService } from '../src/modules/videos/video.service';
-import { TranscoderService } from '../src/modules/transcoder/transcoder.service';
+import Redis from 'ioredis';
+import { RedisService } from '../src/infra/redis/redis.service';
+import {
+  TranscoderService,
+  QUEUE_KEY,
+  PROCESSING_QUEUE_KEY,
+} from '../src/modules/transcoder/transcoder.service';
 
 const url = process.env.JOB_LIFECYCLE_DATABASE_URL;
 const integration = url ? describe : describe.skip;
@@ -328,6 +334,8 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           videoId: id,
           attempt,
           jobId: dispatchId(id, attempt),
+          storageKey: 'raw.mp4',
+          resolutions: ['720p'],
         }),
       ]);
       try {
@@ -518,5 +526,395 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       await lock.query('ROLLBACK');
       lock.release();
     }
+  });
+  const live = process.env.JOB_LIFECYCLE_REDIS_URL ? describe : describe.skip;
+  live('handoff recovery with disposable Redis', () => {
+    let client: Redis;
+    let adapter: RedisService;
+    let db: ReturnType<typeof createDb>;
+    const createDb = () => drizzle(pool, { schema });
+    const makeWorker = (source = {}, ffmpeg = {}) =>
+      new TranscoderService(
+        db,
+        adapter,
+        source as any,
+        new ConfigService(),
+        ffmpeg as any,
+      );
+    const payload = (id: string, attempt = 1) => ({
+      videoId: id,
+      attempt,
+      jobId: dispatchId(id, attempt),
+      userId: 'owner',
+      storageKey: 'raw.mp4',
+      resolutions: ['720p'],
+      title: 'Video',
+      slug: 'video',
+    });
+    const queued = async () =>
+      (await client.lrange(QUEUE_KEY, 0, -1)).map((raw) => JSON.parse(raw));
+    const age = (id: string) =>
+      pool.query(
+        "UPDATE videos SET enqueued_at = now()-interval '20 minutes' WHERE id=$1",
+        [id],
+      );
+    async function reserve(attempt = 1) {
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET attempt=$2,cycle_attempt=$2,enqueue_state='enqueued',active_job_id=$3,enqueued_at=now(),resolutions=$4 WHERE id=$1",
+        [id, attempt, dispatchId(id, attempt), JSON.stringify(['720p'])],
+      );
+      return id;
+    }
+    const processing = (id: string, liveLease: boolean) =>
+      pool.query(
+        "UPDATE videos SET status='processing',enqueue_state='processing',active_job_id='owner',heartbeat_lease=now()+$2*interval '1 minute' WHERE id=$1",
+        [id, liveLease ? 1 : -1],
+      );
+    beforeEach(async () => {
+      const address = new URL(process.env.JOB_LIFECYCLE_REDIS_URL!);
+      if (
+        address.protocol !== 'redis:' ||
+        !['localhost', '127.0.0.1', '[::1]'].includes(address.hostname) ||
+        address.search
+      ) {
+        throw new Error(
+          'Use a dedicated loopback Redis instance without query options',
+        );
+      }
+      await migrateThrough();
+      client = new Redis(address.href, {
+        keyPrefix: namespace + ':',
+        lazyConnect: true,
+        retryStrategy: () => null,
+      });
+      await client.connect();
+      adapter = new RedisService(new ConfigService());
+      Object.assign(adapter, { client, isConnected: true });
+      db = createDb();
+    });
+    afterEach(async () => {
+      try {
+        if (client?.status === 'ready')
+          await client.del(QUEUE_KEY, PROCESSING_QUEUE_KEY);
+      } finally {
+        client?.disconnect();
+      }
+    });
+
+    it('keeps an interrupted move until the database recovers, then acknowledges a lost push response without duplicating', async () => {
+      const id = await reserve();
+      const item = JSON.stringify(payload(id));
+      await client.rpush(QUEUE_KEY, item);
+      const service = makeWorker();
+      jest.spyOn(db, 'update').mockImplementationOnce(() => {
+        throw new Error('database unavailable during claim');
+      });
+      await service.processNextJob();
+      expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([item]);
+      expect(await read(id)).toMatchObject({ status: 'uploaded', attempt: 1 });
+      jest
+        .spyOn(adapter, 'rpush')
+        .mockImplementationOnce(async (key, value) => {
+          await client.rpush(key, value);
+          throw new Error('response lost after Redis accepted write');
+        });
+      expect(await service.recoverStuckJobs()).toEqual([]);
+      expect(await client.llen(QUEUE_KEY)).toBe(1);
+      expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([item]);
+      expect(await service.recoverStuckJobs()).toEqual([]);
+      expect(await queued()).toEqual([
+        expect.objectContaining({ videoId: id, attempt: 1 }),
+      ]);
+      expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+    });
+
+    it('reaches stale work beyond a full first page of confirmed deliveries', async () => {
+      const ids: string[] = [];
+      for (let i = 0; i < 51; i++) {
+        const id = await reserve();
+        await age(id);
+        ids.push(id);
+      }
+      ids.sort();
+      const last = ids.pop()!;
+      await client.rpush(
+        QUEUE_KEY,
+        ...ids.map((id) => JSON.stringify(payload(id))),
+      );
+      expect(await makeWorker().recoverStuckJobs()).toEqual([last]);
+      expect((await queued()).map((job) => job.videoId)).toEqual([
+        ...ids,
+        last,
+      ]);
+    });
+
+    it('rejects an outdated replay snapshot even if the same dispatch returns to the same state', async () => {
+      const id = await reserve();
+      await age(id);
+      const snapshot = await read(id);
+      const inspect = adapter.lrange.bind(adapter);
+      jest
+        .spyOn(adapter, 'lrange')
+        .mockImplementationOnce(async (key, start, stop) => {
+          // Simulate a second handoff that restored the same visible fields.
+          await pool.query(
+            'UPDATE videos SET updated_at=updated_at WHERE id=$1',
+            [id],
+          );
+          return inspect(key, start, stop);
+        });
+      await expect(makeWorker().recoverStuckJobs()).resolves.toEqual([]);
+      expect(await read(id)).toEqual(snapshot);
+      expect(await client.llen(QUEUE_KEY)).toBe(0);
+      await expect(makeWorker().recoverStuckJobs()).resolves.toEqual([id]);
+      expect(await client.llen(QUEUE_KEY)).toBe(1);
+    });
+    it('replays after lost publication, suppresses exact copies, and keeps ambiguous and live legacy owners', async () => {
+      const sweep = makeWorker();
+      const id = await reserve(2);
+      await age(id);
+      const current = payload(id, 2);
+      await client.rpush(
+        QUEUE_KEY,
+        JSON.stringify(payload(id)),
+        JSON.stringify({ ...current, storageKey: '' }),
+      );
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([id]);
+      expect(
+        (await queued()).filter(
+          (j) => j.attempt === 2 && j.storageKey === 'raw.mp4',
+        ),
+      ).toHaveLength(1);
+      await age(id);
+      await client.rpush(PROCESSING_QUEUE_KEY, JSON.stringify(current));
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+      expect(await client.llen(QUEUE_KEY)).toBe(3);
+      await pool.query("UPDATE videos SET status='processing' WHERE id=$1", [
+        id,
+      ]);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([id]);
+      expect(await read(id)).toMatchObject({
+        status: 'uploaded',
+        attempt: 2,
+        active_job_id: current.jobId,
+      });
+      expect(await client.llen(QUEUE_KEY)).toBe(3);
+      const other = await reserve();
+      await pool.query(
+        "UPDATE videos SET status='processing',heartbeat_lease=now()+interval '1 minute' WHERE id=$1",
+        [other],
+      );
+      await age(other);
+      const before = await read(other);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await read(other)).toEqual(before);
+      await pool.query(
+        "UPDATE videos SET active_job_id='unknown',heartbeat_lease=null WHERE id=$1",
+        [other],
+      );
+      const ambiguous = await read(other);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await read(other)).toEqual(ambiguous);
+    });
+
+    it('isolates malformed entries from infrastructure failures and retains a replayable copy on zero', async () => {
+      const sweep = makeWorker();
+      const id = await reserve(3);
+      const raw = JSON.stringify(payload(id, 3));
+      await client.rpush(PROCESSING_QUEUE_KEY, '{', 'null', raw);
+      jest
+        .spyOn(adapter, 'get')
+        .mockRejectedValueOnce(new Error('read unavailable'));
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([raw]);
+      jest.spyOn(adapter, 'rpush').mockResolvedValueOnce(0);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([raw]);
+      expect(await client.llen(QUEUE_KEY)).toBe(0);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([id]);
+      expect(await queued()).toEqual([
+        expect.objectContaining({ attempt: 3, jobId: dispatchId(id, 3) }),
+      ]);
+      expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+    });
+
+    it('repairs a committed retry after a failed push and never increments the exhausted cycle', async () => {
+      const sweep = makeWorker();
+      const id = await reserve();
+      await processing(id, false);
+      Object.assign(adapter, { isConnected: false });
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual([]);
+      expect(await read(id)).toMatchObject({
+        status: 'uploaded',
+        attempt: 2,
+        active_job_id: dispatchId(id, 2),
+      });
+      Object.assign(adapter, { isConnected: true });
+      await age(id);
+      const last = await reserve(3);
+      await processing(last, false);
+      await expect(sweep.recoverStuckJobs()).resolves.toEqual(
+        expect.arrayContaining([id, last]),
+      );
+      expect(await read(last)).toMatchObject({
+        ...cleared,
+        status: 'failed',
+        attempt: 3,
+        cycle_attempt: 3,
+      });
+      expect(await queued()).toEqual([
+        expect.objectContaining({ videoId: id, attempt: 2 }),
+      ]);
+    });
+
+    it('fences concurrent sweepers and protects a renewing worker for 20 rounds', async () => {
+      const a = makeWorker(),
+        b = makeWorker();
+      for (let n = 0; n < 20; n++) {
+        const expired = await reserve();
+        const active = await reserve();
+        await processing(expired, false);
+        await processing(active, true);
+        const raw = JSON.stringify(payload(active));
+        await client.rpush(PROCESSING_QUEUE_KEY, raw);
+        const [first, second, renewed] = await Promise.all([
+          a.recoverStuckJobs(),
+          b.recoverStuckJobs(),
+          db
+            .update(schema.videos)
+            .set({ heartbeat_lease: leaseExpiry(active) })
+            .where(workerGuard(active, 1, 'owner'))
+            .returning({ id: schema.videos.id }),
+        ]);
+        expect([...first, ...second]).toEqual([expired]);
+        expect(renewed).toEqual([{ id: active }]);
+        expect(await read(active)).toMatchObject({
+          active_job_id: 'owner',
+          status: 'processing',
+          attempt: 1,
+        });
+        expect(await read(expired)).toMatchObject({
+          attempt: 2,
+          cycle_attempt: 2,
+          active_job_id: dispatchId(expired, 2),
+        });
+        expect(await queued()).toEqual([
+          expect.objectContaining({ videoId: expired, attempt: 2 }),
+        ]);
+        expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([raw]);
+        await client.del(QUEUE_KEY, PROCESSING_QUEUE_KEY);
+      }
+    }, 60000);
+
+    it('uses database time for reservation and compensation under a skewed local clock', async () => {
+      const id = await seed('uploaded', 0);
+      const sweep = makeWorker();
+      jest.useFakeTimers({
+        doNotFake: [
+          'nextTick',
+          'setTimeout',
+          'setImmediate',
+          'setInterval',
+          'performance',
+        ],
+      });
+      try {
+        jest.setSystemTime(new Date('2100-01-01T00:00:00Z'));
+        jest.spyOn(adapter, 'rpush').mockResolvedValueOnce(0);
+        expect(await sweep.enqueueTranscodeJob(payload(id))).toBe(false);
+        const check = await pool.query(
+          'SELECT enqueue_state,abs(extract(epoch from (updated_at-clock_timestamp())))<10 AS compensated,abs(extract(epoch from (enqueued_at-clock_timestamp())))<10 AS reserved FROM videos WHERE id=$1',
+          [id],
+        );
+        expect(check.rows[0]).toEqual({
+          enqueue_state: 'pending',
+          compensated: true,
+          reserved: true,
+        });
+      } finally {
+        jest.useRealTimers();
+      }
+    });
+
+    it('uses the claimed source and resolutions when a valid identity carries stale metadata', async () => {
+      const id = await reserve();
+      const downloadObjectToFile = jest.fn(
+        async (_key: string, file: string) => {
+          writeFileSync(file, 'source');
+          return true;
+        },
+      );
+      const selectRenditions = jest.fn(() => {
+        throw new Error('stop at selection');
+      });
+      const service = makeWorker(
+        { downloadObjectToFile },
+        {
+          terminateActiveProcess: jest.fn(),
+          probeMedia: jest.fn().mockResolvedValue({}),
+          selectRenditions,
+        },
+      );
+      await client.rpush(
+        QUEUE_KEY,
+        JSON.stringify({
+          ...payload(id),
+          storageKey: 'stale.mp4',
+          resolutions: ['360p'],
+        }),
+      );
+      await service.processNextJob();
+      expect(downloadObjectToFile).toHaveBeenCalledWith(
+        'raw.mp4',
+        expect.any(String),
+      );
+      expect(selectRenditions).toHaveBeenCalledWith({}, ['720p']);
+      expect(await read(id)).toMatchObject({ status: 'failed' });
+      expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+    });
+
+    it('keeps a shutdown handoff discoverable across a concurrent sweep for 20 rounds', async () => {
+      const sweep = makeWorker();
+      for (let round = 0; round < 20; round++) {
+        const id = await reserve(3);
+        await client.rpush(QUEUE_KEY, JSON.stringify(payload(id, 3)));
+        const downloadObjectToFile = jest.fn(async (): Promise<boolean> => {
+          await Promise.all([
+            service.shutdown('SIGTERM'),
+            sweep.recoverStuckJobs(),
+          ]);
+          throw new Error('interrupted at download');
+        });
+        const service = makeWorker(
+          { downloadObjectToFile },
+          { terminateActiveProcess: jest.fn() },
+        );
+        if (round % 2 === 0)
+          jest.spyOn(adapter, 'rpush').mockResolvedValueOnce(0);
+        await service.processNextJob();
+        expect(downloadObjectToFile).toHaveBeenCalledTimes(1);
+        if (round % 2 === 0)
+          expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(1);
+        await sweep.recoverStuckJobs();
+        expect(await read(id)).toMatchObject({
+          status: 'uploaded',
+          attempt: 3,
+          cycle_attempt: 3,
+          heartbeat_lease: null,
+          active_job_id: dispatchId(id, 3),
+        });
+        expect(await queued()).toEqual([
+          expect.objectContaining({
+            videoId: id,
+            attempt: 3,
+            jobId: dispatchId(id, 3),
+          }),
+        ]);
+        expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+        await client.del(QUEUE_KEY);
+      }
+    }, 60000);
   });
 });

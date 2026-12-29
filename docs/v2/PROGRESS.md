@@ -1,8 +1,14 @@
 # Vedora V2 progress
 
-Goal 1.1 Phases A and B are complete. Phase C is authorized through publication and awaits acceptance. The other 15 goals are PENDING. Merge and Phase D require separate approval.
+Goal 1.1 Phases A through C are complete. Phase D is authorized through publication and awaits acceptance. Merge requires separate approval. The other 15 goals are PENDING.
 
 ## Execution history
+
+### 2026-12-29 - Goal 1.1 Phase D
+
+Phase C passed [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52367371904) and [PR CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52368150159). The owner approved [PR #5](https://github.com/KartikaySingh0211/vedora/pull/5), integrating 428e0b2 as ba55fee. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52368593943) passed. A01 confirmed equal trees, retained backups, synchronized the goal and removed the Phase C worktree and branches. The owner then authorized local-only engineering instructions across active branches. History remains intact.
+
+A01 based `phase/v2-1.1-d-recovery` in `vedora-worktrees/v2-1.1-d-recovery` on `feat/v2-1.1-job-lifecycle` at [b6532e6](https://github.com/KartikaySingh0211/vedora/commit/b6532e62d81ceaa392c9b4ea85a89a5be25f26bd) after [CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52370112005). A02 owned service and lifecycle changes, A04 the specs, integration suite and generated OpenAPI, A05 independent review, A06 Markdown and A01 integration and publication. [BUG-021](../bug-fixes/BUG-021-dispatch-recovery.md) records the fixes. A04 passed 23 integration cases and A05 passed the corrected implementation. See [engineering evidence](../ENGINEERING_LOG.md#phase-d-dispatch-recovery). No merge or deployment approval.
 
 ### 2026-12-29 - Goal 1.1 Phase C
 

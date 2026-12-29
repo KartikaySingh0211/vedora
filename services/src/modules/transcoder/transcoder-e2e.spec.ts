@@ -79,6 +79,9 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
       returning: jest.fn().mockImplementation(() =>
         Promise.resolve([
           {
+            storageKey: realVideoKey,
+            resolutions: ['720p', '360p'],
+            duration: 10,
             id: 'test-video-id-01',
             attempt: 1,
           },
@@ -86,6 +89,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
       ),
       select: jest.fn().mockReturnThis(),
       from: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       limit: jest.fn().mockImplementation((n?: number) => {
         if (n === 1) {
           return Promise.resolve([
@@ -227,6 +231,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
   });
 
   it('should mark video as failed and release lock when given a non-existent or corrupt file', async () => {
+    mockDb.returning.mockResolvedValueOnce([{ id: 'corrupt-vid-id', storageKey: 'raw/non-existent-video.mp4', resolutions: ['720p'], duration: 1 }]);
     await expect(
       service.executeTranscoding({
         videoId: 'corrupt-vid-id',

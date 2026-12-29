@@ -29,6 +29,9 @@ describe('TranscoderService', () => {
       where: jest.fn().mockReturnThis(),
       returning: jest.fn().mockResolvedValue([
         {
+          storageKey: 'videos/vid-123/raw.mp4',
+          resolutions: ['720p', '360p'],
+          duration: 10,
           id: '00000000-0000-0000-0000-000000000001',
           attempt: 1,
         },

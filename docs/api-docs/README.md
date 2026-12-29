@@ -422,7 +422,7 @@ Echo the exact dispatched `attempt` including values above three. Inspect `succe
 | 409 | Ineligible state or missing source. Refresh video status. Do not force another dispatch. |
 | 503 | Delivery unconfirmed, including when only a processing-list copy exists. Check status before retrying with backoff. The job may still run. |
 
-Clients that previously assumed unconditional acceptance must handle these outcomes. Upload completion still runs dispatch asynchronously. See [BUG-018](../bug-fixes/BUG-018-transcode-dispatch.md) and the [OpenAPI contract](../openapi.json).
+Clients that previously assumed unconditional acceptance must handle these outcomes. Upload completion still runs dispatch asynchronously. [Recovery](../bug-fixes/BUG-021-dispatch-recovery.md) can redeliver the same attempt. A processing-list entry alone does not confirm a 202 response. See [BUG-018](../bug-fixes/BUG-018-transcode-dispatch.md) and the [OpenAPI contract](../openapi.json).
 
 ### 7. Player Settings & Public Embeds (`/api/v1/player-settings`)
 

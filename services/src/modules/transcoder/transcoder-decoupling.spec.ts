@@ -35,12 +35,16 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       where: jest.fn().mockReturnThis(),
       returning: jest.fn().mockResolvedValue([
         {
+          storageKey: 'raw/vid.mp4',
+          resolutions: ['720p', '360p'],
+          duration: 10,
           id: 'test-video-decoupling-1',
           attempt: 1,
         },
       ]),
       select: jest.fn().mockReturnThis(),
       from: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       limit: jest.fn().mockImplementation((n?: number) => {
         if (n === 1) {
           return Promise.resolve([
@@ -492,6 +496,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         JSON.stringify({ ...job, attempt: 3, jobId: 'vdr_job_vid-a_3' }),
       );
       mockDb.returning.mockResolvedValueOnce([]);
+      mockDb.limit.mockResolvedValueOnce([{ ...processing, cycle_attempt: 3, attempt: 3 }]);
       await expect(transcoderService.recoverStuckJobs()).resolves.toEqual([]);
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({ status: 'failed' }),
@@ -589,7 +594,9 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         await expect(transcoderService.recoverStuckJobs()).resolves.toEqual(
           confirmed ? [row.id] : [],
         );
-        expect(mockDb.update).not.toHaveBeenCalled();
+        expect(mockDb.update).toHaveBeenCalledTimes(1);
+        expect(mockDb.set.mock.calls[0][0]).not.toHaveProperty('attempt');
+        expect(mockDb.set.mock.calls[0][0]).not.toHaveProperty('cycle_attempt');
         expect(mockRedis.rpush).toHaveBeenCalledWith(QUEUE_KEY, last);
         expectHandoff(confirmed, last);
       });
@@ -707,7 +714,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
     it('should throw and prevent commit if attempt fencing fails on ready transition', async () => {
       // First returning (claim) succeeds, second returning (ready transition) returns empty
       mockDb.returning
-        .mockResolvedValueOnce([{ id: 'vid-fence-2' }]) // claim succeeds
+        .mockResolvedValueOnce([{ id: 'vid-fence-2', storageKey: 'raw/vid.mp4', resolutions: ['720p'], duration: 10 }]) // claim succeeds
         .mockResolvedValueOnce([]); // ready transition fenced out!
 
       await expect(
@@ -781,7 +788,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       mockRedis.renewLock.mockResolvedValueOnce(true); // Redis renewal succeeds
       // First returning (claim) succeeds, second returning (heartbeat renewal update) returns empty
       mockDb.returning
-        .mockResolvedValueOnce([{ id: 'vid-renew-db-fail' }])
+        .mockResolvedValueOnce([{ id: 'vid-renew-db-fail', storageKey: 'raw/vid.mp4', resolutions: ['720p'], duration: 10 }])
         .mockResolvedValueOnce([]); // DB heartbeat renewal fenced out
 
       let resolveTranscode: (val: any) => void = () => {};
@@ -1286,7 +1293,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(webhookRes.success).toBe(false);
 
       // 3. Local worker finishes transcoding and commits ready
-      mockDb.returning.mockResolvedValueOnce([{ id: vidId }]).mockResolvedValueOnce([{ id: vidId }]); // claim and ready
+      mockDb.returning.mockResolvedValueOnce([{ id: vidId, storageKey: 'raw/vid.mp4', resolutions: ['720p'], duration: 10 }]).mockResolvedValueOnce([{ id: vidId }]); // claim and ready
 
       await expect(
         transcoderService.executeTranscoding({
@@ -1498,7 +1505,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         .mockResolvedValueOnce([]) // Step 1
         .mockResolvedValueOnce([]) // Step 2
         .mockResolvedValueOnce([]) // Step 3
-        .mockResolvedValueOnce([{ status: 'processing', cycle_attempt: 1, attempt: 1 }]) // Step 4 select video
+        .mockResolvedValueOnce([{ id: interruptedJob.videoId, storage_key: interruptedJob.storageKey, resolutions: interruptedJob.resolutions, enqueue_state: 'processing', status: 'processing', cycle_attempt: 1, attempt: 1 }]) // Step 4 select video
         .mockResolvedValueOnce([{ status: 'uploaded', cycle_attempt: 2, attempt: 2 }]); // winner advanced
 
       mockRedis.lrange

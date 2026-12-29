@@ -1,6 +1,6 @@
 # Goal 1.1 — Reliable job lifecycle and state management
 
-Revision 1 · 2026-12-28 · baseline 6bd62d8 · **A and B integrated, C authorized through publication**
+Revision 1 · 2026-12-28 · baseline 6bd62d8 · **A through C integrated, D authorized through publication**
 
 Make each accepted transcode traceable to one durable current attempt. Reject stale writers, avoid false delivery acknowledgments and leave interrupted handoffs discoverable. Preserve the five public video statuses, Redis lists, worker topology and existing three-attempt recovery budget. This proposal covers persisted lifecycle decisions. Retry scheduling and DLQ belong to 1.2, broader crash recovery and R2 artifact consistency to 1.3, shutdown redesign to 1.4. No exactly-once delivery claim.
 
@@ -96,6 +96,8 @@ Run full regression and build in an isolated workspace per phase. Inspect genera
 
 2026-12-29 - Phase B integrated at 211ea3b. Owner authorized C through push and CI only. See [progress](../PROGRESS.md) and [ADR-015](../../decisions/ADR-015-lease-ownership.md). No merge or D approval.
 
+2026-12-29 - Phase C integrated at ba55fee. The owner approved D only through push and CI from b6532e6. [Progress](../PROGRESS.md) records ownership. For D, set both disposable service URLs using the [integration procedure](../../bug-fixes/BUG-021-dispatch-recovery.md#reproduction-and-verification). Missing Redis coverage blocks acceptance. See [ADR-016](../../decisions/ADR-016-dispatch-recovery.md). Acceptance and merge remain pending.
+
 ## Finding register
 
 | ID | Evidence and consequence | Planned correction and owner |
@@ -106,9 +108,9 @@ Run full regression and build in an isolated workspace per phase. Inspect genera
 | F04 | Two completion readers can both update by ID and increment accounting. | B implemented. Lock the owned video before storage. Only the winner counts. Tested contention timeout and concurrent completion on PostgreSQL. |
 | B-T1 | The E2E Jest configuration failed loading ESM Nest dependencies. | A04 aligned the transform allowlist with the unit config. Seven PostgreSQL tests passed. |
 | F05 | Claim omits dispatch identity. Renewal and success omit live lease checks. Success may retain a lease. | C implemented guarded writes and cleanup. See [BUG-020](../../bug-fixes/BUG-020-lease-ownership.md) for C-Q1 through C-Q4 and C-T1 through C-T2. |
-| F06 | Recovery can leave processing/enqueued outside stale dispatch scans. Queue comparison uses video ID alone. | A02/A protect failed handoffs. A02/D reconcile exact attempts and legacy combinations. |
-| F07 | A sweeper decision can predate a renewed lease. | C rechecks ownership and database expiry on retry and exhaustion. A02/D retains queue reconciliation. |
-| F08 | Rejection-only Redis failure mock misses resolved zero. | A04/A test adapter outcomes and queue ordering. A04/D verify real races. |
+| F06 | Recovery can leave processing/enqueued outside stale dispatch scans. Queue comparison uses video ID alone. | D reconciles exact attempts and eligible legacy rows across pages. [BUG-021](../../bug-fixes/BUG-021-dispatch-recovery.md) traces D-Q1, D-Q2, D-T1, D-T2 and D-ENV. |
+| F07 | A sweeper decision can predate a renewed lease. | C rechecks ownership and database expiry on retry and exhaustion. D checks the observed row version before replay. A04 verified stale snapshot rejection. |
+| F08 | Rejection-only Redis failure mock misses resolved zero. | A04/A test adapter outcomes and queue ordering. A04/D verified 20 rounds each of concurrent sweeps with renewal and shutdown recovery on PostgreSQL and Redis. |
 | A-Q1 | First QA review found mixed-case route UUIDs could produce Redis identities inconsistent with stored UUIDs. | A02/A publish and look up the stored ID. A04 test both paths. |
 | A-Q2 | A database error during compensation could mask unconfirmed delivery as HTTP 500. | A02/A isolate compensation failure, preserve 503 and log safely. A04 test double failure. |
 | A-Q3 | Duplicate confirmation scans the full Redis list. Work and bytes grow with queue depth. | A03/4.2 measure under load before selecting a bounded lookup or index. Open performance risk. |

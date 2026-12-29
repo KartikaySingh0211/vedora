@@ -194,7 +194,7 @@ Defined in [`services/src/modules/transcoder/dto/`](../../services/src/modules/t
 
 ### TranscoderProcessResponseDto
 
-`POST /api/v1/transcoder/process/:videoId` preserves the 202 body with required fields `status` (literal `enqueued`) and `videoId` (requested UUID). Acceptance confirms dispatch only. The server uses the stored UUID internally. Missing or foreign videos return 404, ineligible videos 409 and unconfirmed publication 503. These errors use the documented `ErrorResponseDto`. See [manual dispatch outcomes](README.md#manual-dispatch-outcomes) and [ADR-013](../decisions/ADR-013-transcode-dispatch.md).
+`POST /api/v1/transcoder/process/:videoId` preserves the 202 body with required fields `status` (literal `enqueued`) and `videoId` (requested UUID). Acceptance confirms dispatch only. Internal [redelivery](../decisions/ADR-016-dispatch-recovery.md) preserves the identity. The worker reads source metadata from the database claim. The server uses the stored UUID internally. Missing or foreign videos return 404, ineligible videos 409 and unconfirmed publication 503. These errors use the documented `ErrorResponseDto`. See [manual dispatch outcomes](README.md#manual-dispatch-outcomes) and [ADR-013](../decisions/ADR-013-transcode-dispatch.md).
 
 ### `TranscoderWebhookDto`
 Signed payload posted to `POST /api/v1/transcoder/webhook`.
