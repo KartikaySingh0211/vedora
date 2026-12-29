@@ -1,6 +1,6 @@
 # BUG-021 - Interrupted dispatches could remain undiscoverable
 
-2026-12-29 - Backend / transcoder - High - Functional and QA checks passed, acceptance pending
+2026-12-29 - Backend / transcoder - High - [Integrated in Goal 1.1](../v2/PROGRESS.md#goal-11-completion)
 
 ## Symptoms and evidence
 

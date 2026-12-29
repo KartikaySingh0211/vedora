@@ -1,6 +1,6 @@
 # Goal 1.1 — Reliable job lifecycle and state management
 
-Revision 1 · 2026-12-28 · baseline 6bd62d8 · **A through C integrated, D authorized through publication**
+Revision 1 · 2026-12-28 · baseline 6bd62d8 · **COMPLETE** · [Owner acceptance and integration](../PROGRESS.md#goal-11-completion)
 
 Make each accepted transcode traceable to one durable current attempt. Reject stale writers, avoid false delivery acknowledgments and leave interrupted handoffs discoverable. Preserve the five public video statuses, Redis lists, worker topology and existing three-attempt recovery budget. This proposal covers persisted lifecycle decisions. Retry scheduling and DLQ belong to 1.2, broader crash recovery and R2 artifact consistency to 1.3, shutdown redesign to 1.4. No exactly-once delivery claim.
 

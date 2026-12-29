@@ -869,6 +869,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       expect(downloadObjectToFile).toHaveBeenCalledWith(
         'raw.mp4',
         expect.any(String),
+        true,
       );
       expect(selectRenditions).toHaveBeenCalledWith({}, ['720p']);
       expect(await read(id)).toMatchObject({ status: 'failed' });

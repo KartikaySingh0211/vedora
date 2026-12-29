@@ -1,8 +1,24 @@
 # Vedora V2 progress
 
-Goal 1.1 Phases A through C are complete. Phase D is authorized through publication and awaits acceptance. Merge requires separate approval. The other 15 goals are PENDING.
+Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phase A is authorized through publication only. The other 14 goals are pending.
 
 ## Execution history
+
+### Goal 1.2 Phase A
+
+2026-12-29 - The owner approved [revision 1](plans/goal-1.2.md), including implementation and publication of A only. A01 created `feat/v2-1.2-retry-dlq` at [1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea) and `phase/v2-1.2-a-failure-policy` in `vedora-worktrees/v2-1.2-a-failure-policy`. The worktree includes the earlier audit and Goal 1.1 completion records.
+
+A02 implemented classification and bounded diagnostics. A04 verified 180 focused and 230 transcoder tests with overlap. A05 passed the integrated review including storage fallback. A06 reconciled the [incident](../bug-fixes/BUG-022-transcode-failure-policy.md), [decision](../decisions/ADR-017-transcode-failure-policy.md) and affected guides. A01 records [final evidence](../ENGINEERING_LOG.md#goal-12-phase-a). No merge or Phase B authorization.
+
+### 2026-12-29 - Goal 1.2 audit
+
+Planning only. The [finding register and proposed phases](plans/goal-1.2.md) cover R01 through R08. Focused baseline passed 121 tests. No implementation or Git publication authorized.
+
+### Goal 1.1 completion
+
+2026-12-29 - Owner accepted all four phases. Phase D passed [push](https://github.com/KartikaySingh0211/vedora/actions/runs/52483908966), [PR #6](https://github.com/KartikaySingh0211/vedora/pull/6) [checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52484652962) and [post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52484996150). The 1d14f1a and 84cf5aa trees matched before cleanup. Local files and backups were preserved.
+
+[PR #7](https://github.com/KartikaySingh0211/vedora/pull/7) merged 84cf5aa into develop/v2 at 31155b8 using [merge commit 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea). Backend, SDK, dashboard and landing passed on the [PR](https://github.com/KartikaySingh0211/vedora/actions/runs/52486529909) and [integration](https://github.com/KartikaySingh0211/vedora/actions/runs/52486852546). Verified both parents and identical contents, synchronized develop/v2 and removed the temporary branches and worktrees. Main and the V1 tag were preserved. No deployment. Migration 0007 still requires [cutover checks](../decisions/ADR-014-job-cycle.md#rollout). Earlier entries retain their historical approval state.
 
 ### 2026-12-29 - Goal 1.1 Phase D
 

@@ -731,12 +731,10 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         }),
       ).rejects.toThrow('Database fencing prevented commit');
 
-      // Database should NOT have committed ready
-      expect(mockDb.set).toHaveBeenCalledWith(
-        expect.objectContaining({
-          status: 'failed',
-        }),
-      );
+      // The rejected ready CAS must not be followed by a stale failure write.
+      expect(mockDb.update).toHaveBeenCalledTimes(2);
+      expect(mockDb.set).toHaveBeenNthCalledWith(2, expect.objectContaining({ status: 'ready' }));
+      expect(mockDb.set).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'failed' }));
     });
   });
 
@@ -1013,7 +1011,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           status: 'failed',
           active_job_id: null,
           heartbeat_lease: null,
-          last_error: 'Worker B encounters genuine error',
+          last_error: 'Unknown execution failure [redacted]',
         }),
       );
     });
@@ -1029,7 +1027,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           status: 'failed',
           active_job_id: null,
           heartbeat_lease: null,
-          last_error: 'Real transcode error',
+          last_error: 'Unknown execution failure [redacted]',
         }),
       );
     });
@@ -1094,7 +1092,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       const res = await transcoderService.handleWebhook(sig, rawPayload, payloadObj as any);
 
       expect(res.success).toBe(false);
-      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'FFmpeg segfault in cloud worker', 2);
+      expect(res.message).toBe('Transcoding failure registered');
+      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'external failure', 2);
     });
 
     it('should reject webhook when attempt is missing from payload', async () => {

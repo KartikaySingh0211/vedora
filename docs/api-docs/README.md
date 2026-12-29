@@ -325,6 +325,8 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
 
 The owner may retry a failed video. A 200 response returns the reserved video with queue delivery potentially pending. A 400 indicates an ineligible state, a changed attempt including a concurrent retry winner, or exhausted identity space. Refresh status before taking further action. A missing or foreign video yields 404. [ADR-014](../decisions/ADR-014-job-cycle.md) explains why a new processing cycle can begin above attempt three.
 
+A transient worker failure can still become terminal. No delayed execution is scheduled by the [Phase A policy](../decisions/ADR-017-transcode-failure-policy.md). Use the returned status and the owner retry contract above.
+
 #### `GET /api/v1/videos`
 - **Summary**: List all videos for authenticated caller.
 - **Query Parameter**: `playlistId` (optional UUID filter).
