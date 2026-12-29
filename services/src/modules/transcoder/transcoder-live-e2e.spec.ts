@@ -124,6 +124,9 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       returning: jest.fn().mockImplementation(() =>
         Promise.resolve([
           {
+            storageKey: syntheticVideoKey,
+            resolutions: ['720p', '360p'],
+            duration: 10,
             id: 'phase3-vid-001',
             attempt: 1,
           },
@@ -395,6 +398,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       };
 
       await service.enqueueTranscodeJob(jobData);
+      mockDb.returning.mockResolvedValueOnce([{ id: 'phase3-vid-corrupt', storageKey: corruptVideoKey, resolutions: ['360p'], duration: 1 }]);
       const processed = await service.processNextJob();
       expect(processed).toBe(true);
 

@@ -29,6 +29,9 @@ describe('TranscoderService', () => {
       where: jest.fn().mockReturnThis(),
       returning: jest.fn().mockResolvedValue([
         {
+          storageKey: 'videos/vid-123/raw.mp4',
+          resolutions: ['720p', '360p'],
+          duration: 10,
           id: '00000000-0000-0000-0000-000000000001',
           attempt: 1,
         },
@@ -237,6 +240,8 @@ describe('TranscoderService', () => {
     it('should execute transcoding, upload manifests, and set status to ready', async () => {
       await service.executeTranscoding({
         videoId: 'vid-123',
+        attempt: 1,
+        jobId: 'vdr_job_vid-123_1',
         userId: 'user-1',
         storageKey: 'videos/vid-123/raw.mp4',
         resolutions: ['720p'],
@@ -303,11 +308,22 @@ describe('TranscoderService', () => {
       );
     });
 
+    it('rejects an earlier attempt with the same ready manifest', async () => {
+      mockDb.limit.mockResolvedValueOnce([
+        { id: videoId, status: 'ready', attempt: 4, master_m3u8_key: payloadDto.masterKey },
+      ]);
+      const signature = createValidSignature(rawPayload);
+      await expect(service.handleWebhook(signature, rawPayload, payloadDto))
+        .resolves.toMatchObject({ success: false });
+      expect(mockDb.update).not.toHaveBeenCalled();
+    });
+
     it('should be idempotent if video is already ready', async () => {
       mockDb.limit.mockResolvedValueOnce([
         {
           id: videoId,
           user_id: 'user_1',
+          attempt: 1,
           status: 'ready',
           master_m3u8_key: payloadDto.masterKey,
         },

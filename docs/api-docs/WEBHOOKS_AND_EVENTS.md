@@ -26,7 +26,7 @@ Vedora exposes an asynchronous webhook ingestion endpoint for transcoding status
 
 ### Authentication & Signature Verification
 
-When the transcoding pipeline completes processing a video, the worker issues an HTTP POST request to this endpoint. The request includes an HMAC-SHA256 digest calculated using the shared secret (`TRANSCODER_SECRET` or `API_KEY_DIGEST_SECRET`).
+External workers sign the exact request bytes with the configured `TRANSCODER_WEBHOOK_SECRET` (at least 32 characters after trimming). Echo the job's positive integer `attempt` on success and failure, including identities above three. The example assumes execution 4. Never substitute the cycle position. See [ADR-014](../decisions/ADR-014-job-cycle.md).
 
 #### Header:
 ```
@@ -38,13 +38,15 @@ Content-Type: application/json
 ```typescript
 import * as crypto from 'crypto';
 
-const secret = process.env.TRANSCODER_SECRET || 'your-transcoder-secret';
+const secret = process.env.TRANSCODER_WEBHOOK_SECRET?.trim();
+if (!secret || secret.length < 32) throw new Error('Configure webhook secret');
 const payload = JSON.stringify({
   videoId: '3fa85f64-5717-4562-b3fc-2c963f66afa6',
   masterKey: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8',
   totalDuration: 120,
   renditions: ['720p', '1080p'],
   transcodedSize: 142606336,
+  attempt: 4,
   status: 'completed',
 });
 
@@ -62,6 +64,7 @@ const signature = crypto
   "totalDuration": 120,
   "renditions": ["720p", "1080p"],
   "transcodedSize": 142606336,
+  "attempt": 4,
   "status": "completed"
 }
 ```
@@ -71,36 +74,22 @@ const signature = crypto
   ```json
   {
     "success": true,
-    "message": "Webhook processed successfully"
+    "message": "Video marked ready"
   }
   ```
-- **`400 Bad Request`**: Validation failure or signature mismatch.
-- **`404 Not Found`**: Video ID does not exist in the database.
+- Signed callbacks may write only the matching processing attempt when both owner and lease are absent or the lease has expired. Equality counts as expired. A Redis miss cannot override a live lease. A fenced failure returns `Fenced out: failure not registered`. See [BUG-020](../bug-fixes/BUG-020-lease-ownership.md).
+- Inspect `success`. An already ready video acknowledges only a completed callback matching both attempt and master key. A stale attempt or conflicting ready callback cannot overwrite the result. A registered failure also returns `success: false`.
+- **`400 Bad Request`** for invalid payload or out-of-range attempt. **`401 Unauthorized`** for missing or invalid signing credentials. **`404 Not Found`** for unknown video.
 
 ---
 
 ## 3. Testing Webhooks Locally via Swagger UI & cURL
 
-### Testing in Swagger UI
-1. Navigate to `http://localhost:8080/api/docs`.
-2. Expand the **Transcoder** tag.
-3. Click **Try it out**.
-4. The request body is pre-filled with a valid, working sample.
-5. In a development environment without signature enforcement enabled, simply click **Execute** to verify the controller handler.
+Use an isolated test video and a real dispatch identity. Send the identical serialized payload and matching signature in Swagger UI or via cURL. Reformatting JSON changes the signed bytes. For cURL, provide the test signature through `SIGNATURE` and save the exact signed bytes to `payload.json` without a trailing newline.
 
-### Testing with cURL
-
-#### Transcoder Webhook Simulation:
 ```bash
 curl -X POST "http://localhost:8080/api/v1/transcoder/webhook" \
   -H "Content-Type: application/json" \
-  -H "x-transcoder-signature: dev-bypass" \
-  -d '{
-    "videoId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-    "masterKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8",
-    "totalDuration": 120,
-    "renditions": ["720p", "1080p"],
-    "transcodedSize": 142606336,
-    "status": "completed"
-  }'
+  -H "x-transcoder-signature: $SIGNATURE" \
+  --data-binary @payload.json
 ```

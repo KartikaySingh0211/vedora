@@ -41,11 +41,15 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       returning: jest.fn().mockResolvedValue([
         {
           id: videoId,
+          storageKey: 'videos/vid-1/source.mp4',
+          resolutions: ['720p'],
+          duration: 30,
           attempt: 1,
         },
       ]),
       select: jest.fn().mockReturnThis(),
       from: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       limit: jest.fn().mockImplementation((n?: number) => {
         if (n === 1) {
           return Promise.resolve([
@@ -319,6 +323,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         {
           id: videoId,
           user_id: 'user_1',
+          attempt: 1,
           status: 'ready',
           master_m3u8_key: sampleDto.masterKey,
         },
@@ -357,6 +362,8 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
   describe('Task 1.3 & 1.5: Transcoder & Storage Failures Never Produce READY', () => {
     const jobPayload = {
       videoId,
+      attempt: 1,
+      jobId: 'vdr_job_' + videoId + '_1',
       userId: 'user-1',
       storageKey: 'videos/vid-1/source.mp4',
       resolutions: ['720p'],
@@ -433,6 +440,17 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
   });
 
   describe('Task 1.4: Queue Processing & Stuck-Job Recovery', () => {
+    function mockProcessingAttempt(id: string, attempt: number) {
+      mockDb.limit
+        .mockResolvedValueOnce([]) // stale dispatches
+        .mockResolvedValueOnce([]) // stranded uploads
+        .mockResolvedValueOnce([]) // expired lease scan
+        .mockResolvedValueOnce([
+          { id, storage_key: 'key-1', resolutions: ['720p'], status: 'processing', enqueue_state: 'processing', attempt, cycle_attempt: attempt, heartbeat_lease: new Date(0) },
+        ]);
+      mockDb.returning.mockResolvedValueOnce([{ id }]);
+    }
+
     it('should re-enqueue interrupted job when lock has expired and attempts < 3', async () => {
       const strandedJob = {
         videoId: 'stranded-video-1',
@@ -440,6 +458,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         resolutions: ['720p'],
         storageKey: 'key-1',
       };
+      mockProcessingAttempt(strandedJob.videoId, strandedJob.attempts);
       mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(strandedJob)]);
       mockRedisService.get.mockResolvedValueOnce(null); // No active lock
 
@@ -464,6 +483,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
         resolutions: ['720p'],
         storageKey: 'key-1',
       };
+      mockProcessingAttempt(maxRetriedJob.videoId, maxRetriedJob.attempts);
       mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(maxRetriedJob)]);
       mockRedisService.get.mockResolvedValueOnce(null); // No active lock
 
@@ -473,8 +493,27 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'failed',
+          active_job_id: null,
+          heartbeat_lease: null,
         }),
       );
+    });
+
+    it('does not exhaust a current attempt based on a mismatched legacy queue entry', async () => {
+      const job = {
+        videoId: 'mismatched-video',
+        attempts: 3,
+        resolutions: ['720p'],
+        storageKey: 'key-1',
+      };
+      mockProcessingAttempt(job.videoId, 1);
+      mockRedisService.lrange.mockResolvedValueOnce([JSON.stringify(job)]);
+      mockRedisService.get.mockResolvedValueOnce(null);
+
+      await expect(service.recoverStuckJobs()).resolves.toEqual([]);
+      expect(mockDb.update).not.toHaveBeenCalled();
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+      expect(mockRedisService.lrem).not.toHaveBeenCalled();
     });
   });
 });

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import {
   pgTable,
   uuid,
@@ -8,6 +9,7 @@ import {
   bigint,
   jsonb,
   index,
+  check,
 } from 'drizzle-orm/pg-core';
 
 export const VideoStatusEnum = [
@@ -91,7 +93,10 @@ export const videos = pgTable(
      * - 'ready' / 'failed': null (terminal states)
      */
     active_job_id: text('active_job_id'),
+    // Global per-video identity fences deliveries and callbacks across manual retries.
     attempt: integer('attempt').default(0).notNull(),
+    // Only this budget counter restarts on an authorized retry.
+    cycle_attempt: integer('cycle_attempt').default(0).notNull(),
     enqueue_state: text('enqueue_state')
       .$type<EnqueueState>()
       .default('pending')
@@ -107,6 +112,10 @@ export const videos = pgTable(
       .notNull(),
   },
   (table) => [
+    check(
+      'videos_job_cycle_check',
+      sql`(${table.attempt} = 0 AND ${table.cycle_attempt} = 0 AND ${table.status} IN ('uploading', 'uploaded') AND ${table.enqueue_state} = 'pending') OR (${table.cycle_attempt} BETWEEN 1 AND 3 AND ${table.attempt} >= ${table.cycle_attempt} AND ${table.status} <> 'uploading')`,
+    ),
     index('videos_user_id_idx').on(table.user_id),
     index('videos_playlist_id_idx').on(table.playlist_id),
     index('videos_status_idx').on(table.status),

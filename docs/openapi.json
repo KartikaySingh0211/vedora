@@ -1225,7 +1225,7 @@
         },
         "responses": {
           "200": {
-            "description": "Video upload confirmed and processing job queued",
+            "description": "Video upload confirmed. Background dispatch may still be pending.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1256,6 +1256,16 @@
           },
           "404": {
             "description": "Video not found or not owned by authenticated user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Another transaction holds the video lock. Retry completion later.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1458,7 +1468,7 @@
     },
     "/api/v1/videos/{id}/retry": {
       "post": {
-        "description": "Resets attempt accounting and enqueues a fresh transcoding job for a video currently in terminal failed status.",
+        "description": "Reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.",
         "operationId": "VideoController_retryTranscode_v1",
         "parameters": [
           {
@@ -1474,7 +1484,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Transcoding job re-enqueued successfully",
+            "description": "Retry reserved. Queue delivery may still be pending.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1484,7 +1494,7 @@
             }
           },
           "400": {
-            "description": "Video is not in failed status",
+            "description": "Video is not failed, the observed attempt changed or no new identity is available",
             "content": {
               "application/json": {
                 "schema": {
@@ -1601,7 +1611,7 @@
         ],
         "responses": {
           "202": {
-            "description": "Transcoding job enqueued in background processing queue",
+            "description": "Current dispatch confirmed, including an already queued attempt",
             "content": {
               "application/json": {
                 "schema": {
@@ -1622,6 +1632,26 @@
           },
           "404": {
             "description": "Video record not found or not owned by user",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Video is not eligible for dispatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Queue delivery could not be confirmed",
             "content": {
               "application/json": {
                 "schema": {

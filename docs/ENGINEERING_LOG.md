@@ -1683,3 +1683,45 @@ The root cause was that `UpdatePlayerSettingsDto.controlBarBg` in `services/src/
 
 A01 established [branch isolation and approval gates](../PLANS.md#branch-hierarchy-and-integration) and project-scoped Codex roles in .codex. [Stage 1](v2/PROGRESS.md) records the V1 baseline, backup and CI-01. Only branch filters change in .github/workflows/ci.yml. Compare all four jobs with V1 and require successful setup-branch CI before integration. No product changes or phase migration are included.
 Local validation on an isolated archive of 6bd62d8 passed 240 backend tests in 20 suites and 11 SDK tests in 5 suites. Backend build, SDK compilation, dashboard build and landing-page lint and build exited 0. No Phase A source or tests were included.
+
+## 2026-12-28 — Goal 1.1 Phase A · Confirmed dispatch
+
+- **Context and decision.** [BUG-018](bug-fixes/BUG-018-transcode-dispatch.md) connects F01, F02, F08 and the handoff portions of F06/F07 to [ADR-013](decisions/ADR-013-transcode-dispatch.md). Redis can resolve a failed push with zero. The old manual endpoint acknowledged even rejected reservations.
+- **Changes.** In services/src/modules/transcoder, transcoder.service.ts validates positive integer publication, guards owner and state, preserves recovery intent and rechecks leases at replacement. transcoder.controller.ts returns the [documented outcomes](api-docs/README.md#manual-dispatch-outcomes). Updated the architecture guide, API schema guide, OpenAPI, README and incident index.
+- **Verification.** A04 added transcoder.controller.spec.ts and extended transcoder-decoupling.spec.ts. The first run passed 105/106. A processing-only copy can be stranded, so tests distinguish it from a confirmed duplicate. The expanded run passed 114/114. QA found UUID casing and compensation failure defects (A-Q1, A-Q2). A02 corrected both. A04 passed 116/116 with exit 0 and A05 passed re-review. The incident record includes the exact command and limitations.
+- **Open items.** The [finding register](v2/plans/goal-1.1.md#finding-register) assigns later lifecycle work, linear lookup cost and pre-existing test typing errors (A-Q3, A-T1). See [progress](v2/PROGRESS.md) for final regression and human acceptance.
+- **Final regression.** First run 294/295. A04 corrected a mismatched database fixture in transcoder-phase1-regression.spec.ts (A-T2), retained the exhausted-attempt assertions and added mismatch protection. Four suites passed 136/136 and A05 approved the change. Final isolated backend run passed 296/296 across 21 suites. Jest and Nest build exited 0. Regenerated OpenAPI matched byte for byte. The separate test-inclusive TypeScript check still exits 2 with the same ten diagnostics by file as baseline. Phase A awaits human acceptance.
+
+## 2026-12-28 - Stage 2 migration of Goal 1.1 Phase A
+
+A01 migrated the reviewed dispatch implementation, tests and documentation from the verified backup to the phase worktree based on 1c78cd1. The original checkout was preserved. See [progress](v2/PROGRESS.md) for ownership and CI evidence. Independent QA passed. Fresh local checks passed 296 backend and 11 SDK tests, production builds, landing-page lint and OpenAPI regeneration. The 136 targeted cases are part of the backend total. Phase acceptance and squash merge remain pending.
+
+## 2026-12-28 - Goal 1.1 Phase B - Execution identity and completion admission
+
+- [BUG-019](bug-fixes/BUG-019-job-cycle.md) records F03, F04 and B-T2. [ADR-014](decisions/ADR-014-job-cycle.md) documents the new three-attempt cycle, preflight, producer compatibility, coordinated activation and rollback limits.
+- Drizzle migration 0007, schema and metadata add cycle_attempt. The lifecycle helper, video service and controller, transcoder service and job DTO separate dispatch identity from budget and serialize completion before storage. Updated README, architecture diagrams, API guide, callback examples and schema reference.
+- A04 reported 146 targeted and seven PostgreSQL 16.16 tests passing. The E2E config enables required Nest transforms. Storage and Redis were mocked. A05 passed review. The first full run passed 296/297. A04 corrected the exhausted-cycle fixture without changing its assertion. See [progress](v2/PROGRESS.md) for final evidence. No production migration, deployment or external producer verification.
+
+## 2026-12-29 - Phase B verification and publication gate
+
+A04 corrected B-T2 after 296/297 passed. The exhausted-cycle mock now supplies cycle_attempt 3 with its original assertions. A05 approved the correction. Final isolated regression passed 297 backend cases across 21 suites, seven additional PostgreSQL 16.16 tests, and the Nest build. Generated OpenAPI was unchanged on rerun. SDK compilation, 11 SDK tests, dashboard build, landing lint and build passed. The separate test-inclusive type check still reports the ten baseline diagnostics under A-T1. The dedicated database suite ran locally with simulated Redis and storage. Standard CI does not invoke it. See [the migration and cutover procedure](decisions/ADR-014-job-cycle.md#rollout). Publication is authorized. Merge, deployment and Phase C are pending separate approval.
+
+## Phase C lease ownership
+
+2026-12-29 - Goal 1.1 from 211ea3b. [Phase B integration and Phase C authority](v2/PROGRESS.md). F05 permitted stale owner transitions and F07 exposed recovery decisions to races. [ADR-015](decisions/ADR-015-lease-ownership.md) records the decision to fence writes using PostgreSQL time and the current row. [BUG-020](bug-fixes/BUG-020-lease-ownership.md) traces C-Q1 through C-Q4 and C-T1 through C-T2 to fixes, tests and residual risks.
+
+A02 changed services/src/modules/transcoder/job-lifecycle.ts and transcoder.service.ts. A04 added job-lifecycle.spec.ts, updated the service, decoupling, e2e and phase1-regression specs, and extended services/test/job-lifecycle.e2e-spec.ts. No migration or DTO change. Architecture, API references, incident registry, README and V2 records now describe ownership and callback behavior.
+
+A05 returned three findings and passed the corrected implementation after A01 also identified the degraded heartbeat gap. Nest compilation passed. A04 passed 112 baseline and 181 transcoder tests with overlap and 13 disposable PostgreSQL cases. A01 verified equivalent sources for 172 frontend and SDK files. TypeScript 5.9.3 SDK compilation, 11 SDK tests, both frontend builds and landing lint passed. The isolated landing build warned about multiple lockfiles. A-T1 retains the same ten test-inclusive type diagnostics. Phase D remains pending.
+
+C-T3 - The first full regression failed five Swagger setup tests because the local process lacked DATABASE_URL. A04 applied all four backend workflow test settings in process and reran the entire suite. All 306 tests across 22 suites passed. Nest build and 13 additional PostgreSQL integration cases passed. Regenerated OpenAPI matched the tracked content after line-ending normalization. The disposable database was stopped. No environment file or application configuration changed. The separate database suite remains local.
+
+## Phase D dispatch recovery
+
+2026-12-29 - Goal 1.1 from b6532e6. [Phase C acceptance and D authorization](v2/PROGRESS.md). F06 through F08 covered stranded handoffs, stale recovery decisions and incomplete failure tests. [ADR-016](decisions/ADR-016-dispatch-recovery.md) documents the guarded replay decision, operational trade-offs and rollback. [BUG-021](bug-fixes/BUG-021-dispatch-recovery.md) records D-Q1, D-Q2, D-T1, D-T2 and D-ENV.
+
+A02 changed services/src/modules/transcoder/job-lifecycle.ts and transcoder.service.ts. A04 updated job-lifecycle, transcoder.service, transcoder-decoupling, transcoder-e2e, transcoder-live-e2e and transcoder-phase1-regression specs there and extended services/test/job-lifecycle.e2e-spec.ts. A05 requested authoritative claim metadata and consistent database time, then verified the corrections and additional cases. Architecture, API guidance, decision and incident records, README and V2 tracking reflect the new behavior. No DTO or schema change.
+
+A04 passed 112 baseline and 181 transcoder tests with overlap, plus 23 PostgreSQL tests including ten with isolated Redis. A01 verified 171 matching tracked frontend and SDK files. SDK compilation with TypeScript 5.9.3, 11 SDK tests, dashboard build, landing lint and build passed. The scratch workspace produced a multiple-lockfile warning. A-T1 retains ten known test-inclusive diagnostics. A-Q3 remains open for throughput measurement.
+
+Final regression passed under the four backend CI test settings. A04 ran all 306 tests across 22 suites, built Nest and repeated all 23 lifecycle cases with both disposable services configured. A01 verified zero failures and zero pending tests in both Jest reports. Generated OpenAPI matched the baseline Git blob. PostgreSQL and Redis were stopped after verification. The separate integration command remains outside the standard push workflow. Phase D awaits owner acceptance.

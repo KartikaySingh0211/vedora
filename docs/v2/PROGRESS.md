@@ -1,5 +1,56 @@
 # Vedora V2 progress
 
+Goal 1.1 Phases A through C are complete. Phase D is authorized through publication and awaits acceptance. Merge requires separate approval. The other 15 goals are PENDING.
+
+## Execution history
+
+### 2026-12-29 - Goal 1.1 Phase D
+
+Phase C passed [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52367371904) and [PR CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52368150159). The owner approved [PR #5](https://github.com/KartikaySingh0211/vedora/pull/5), integrating 428e0b2 as ba55fee. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52368593943) passed. A01 confirmed equal trees, retained backups, synchronized the goal and removed the Phase C worktree and branches. The owner then authorized local-only engineering instructions across active branches. History remains intact.
+
+A01 based `phase/v2-1.1-d-recovery` in `vedora-worktrees/v2-1.1-d-recovery` on `feat/v2-1.1-job-lifecycle` at [b6532e6](https://github.com/KartikaySingh0211/vedora/commit/b6532e62d81ceaa392c9b4ea85a89a5be25f26bd) after [CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52370112005). A02 owned service and lifecycle changes, A04 the specs, integration suite and generated OpenAPI, A05 independent review, A06 Markdown and A01 integration and publication. [BUG-021](../bug-fixes/BUG-021-dispatch-recovery.md) records the fixes. A04 passed 23 integration cases and A05 passed the corrected implementation. See [engineering evidence](../ENGINEERING_LOG.md#phase-d-dispatch-recovery). No merge or deployment approval.
+
+### 2026-12-29 - Goal 1.1 Phase C
+
+The owner approved Phase B integration and cleanup. [03049e7](https://github.com/KartikaySingh0211/vedora/commit/03049e7b1eae056d9a710555dc17f092978ff03c) passed [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52360234930) and [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52360913500). [PR #4](https://github.com/KartikaySingh0211/vedora/pull/4) was squash merged into the Goal 1.1 branch. [Integration CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52361309344) passed all four jobs after retrying the landing checkout timeout on the same commit. A01 verified identical trees, synchronized the goal, retained backups and ignored artifacts, then removed the Phase B worktree and branches. The checkout runtime warning remains for CI maintenance.
+
+A01 created `phase/v2-1.1-c-lease-ownership` in `vedora-worktrees/v2-1.1-c-lease-ownership` from `feat/v2-1.1-job-lifecycle` at [211ea3b](https://github.com/KartikaySingh0211/vedora/commit/211ea3b3d345e1381f23ec740a28b5580c53d5b6). A02 owned the service and lifecycle guards. A04 owned transcoder tests, PostgreSQL integration and generated OpenAPI. A05 independently reviewed the corrections and passed the integrated revision. A06 reconciled documentation. A01 coordinates integration and publication.
+
+[BUG-020](../bug-fixes/BUG-020-lease-ownership.md) records F05, F07 and the review and test corrections. A04 verified 112 baseline and 181 transcoder tests with overlap plus 13 PostgreSQL cases. See [engineering evidence](../ENGINEERING_LOG.md#phase-c-lease-ownership). No deployment, merge or Phase D approval.
+
+### 2026-12-28 - Goal 1.1 Phase B
+
+The owner accepted Phase A. [PR #3](https://github.com/KartikaySingh0211/vedora/pull/3) passed [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52293919102) and was squash merged as 9723475. All four [integration jobs](https://github.com/KartikaySingh0211/vedora/actions/runs/52294194045) passed. A01 verified equal trees, retained the archive, removed temporary Phase A resources and restored clean main.
+
+The owner approved B only, including the branch, isolated worktree, commit and push. A01 based phase/v2-1.1-b-monotonic-identity on feat/v2-1.1-job-lifecycle at 9723475. A02 owned the migration, schema, lifecycle code and API annotations. A04 owned unit and integration tests, Jest configuration and generated OpenAPI. A05 reviewed the integrated code. A06 owns supporting documentation. A01 records the evidence.
+
+11B-TEST passed 146 targeted tests and seven disposable PostgreSQL 16.16 cases. 11B-QA passed with one stale status finding resolved here. Storage and Redis were simulated. No live Neon test or deployed database change. Before rollout, drain old writers and callbacks and confirm external producers echo the dispatched identity above three. See the [finding register](plans/goal-1.1.md#finding-register).
+
+### 2026-12-28 - Stage 2 migration of Phase A
+
+[Setup PR #2](https://github.com/KartikaySingh0211/vedora/pull/2) merged as 1c78cd1. [Integration CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52258840093) passed all four jobs. Setup cleanup preserved the V1 checkout and verified archive.
+
+The owner authorized branch creation, migration, checks, commit and push only. A01 created feat/v2-1.1-job-lifecycle from verified develop/v2 at 1c78cd1 and isolated phase/v2-1.1-a-reliable-dispatch at the same base in worktree v2-1.1-a-reliable-dispatch. [Goal CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52260891958) passed all four jobs. The 26-file archive supplied 18 Phase A paths after excluding eight identical setup files. Both engineering histories were retained.
+
+ST2-A04 verified 136 targeted tests, all 296 backend tests, the Nest build and unchanged OpenAPI hash. ST2-A05 passed the integrated review. A01 verified SDK compilation, 11 SDK tests, both frontend builds and landing-page lint. Live database and connected Redis race testing remain outside Phase A. Record the phase push SHA and run in the publication report. No merge, cleanup or Phase B authorized.
+
+### 2026-12-28 · Goal 1.1 Phase A verification
+
+- A02 11A-DEV implemented [ADR-013](../decisions/ADR-013-transcode-dispatch.md). A04 11A-TEST passed 114/114 after distinguishing processing-only copies from confirmed duplicates. A05 11A-QA initially failed on UUID casing and compensation errors. A02 11A-FIX corrected both, A04 11A-RETEST passed 116/116 and A05 11A-QA2 passed.
+- A06 11A-DOC synchronized [BUG-018](../bug-fixes/BUG-018-transcode-dispatch.md), API, architecture and operational records. A04 11A-FINAL passed 294/295, exposing A-T2. A01 extended test ownership to the affected regression spec. A04 11A-REGFIX passed 136/136 and A05 11A-QA3 passed. A01 recorded the fixture correction.
+- A04 11A-FINAL2 ran `npm.cmd --prefix $dest test -- --runInBand --silent` and `npm.cmd --prefix $dest run build` against an isolated backend copy with 87 byte-identical source files and a dummy database URL. Both exited 0. All 296 tests passed across 21 suites in 30.044 s. Generated OpenAPI matched the repository hash. No connected PostgreSQL/Redis race verification or deployment.
+- F01, F02, F08, A-Q1, A-Q2 and A-T2 verified for A. F06/F07 have targeted handoff protections only. [Remaining work](plans/goal-1.1.md#finding-register) includes F03–F07, A-Q3 and pre-existing A-T1. Next action is human acceptance of A only.
+
+### 2026-12-28 · Goal 1.1 Phase A authorization
+
+Human approved [v1 and the recommended options](plans/goal-1.1.md#finding-register) for execution of A only. A02 owns dispatch and controller changes, A04 tests, A05 review and A06 verified documentation. A01 coordinates integration and progress. No predecessor. F01, F02, F08 and the failed-handoff part of F06 are in scope. F03–F05, F07 and broader reconciliation remain deferred.
+
+### 2026-12-28 · Goal 1.1 planning
+
+A01 completed the requested code audit and [plan v1](plans/goal-1.1.md) at baseline 6bd62d8. Two targeted Jest suites passed 61 tests. Live races and failure windows remain unverified. Awaiting human review of the proposed identity migration, endpoint behavior and Phase A scope. No implementation started.
+
+Append dated entries below for actual events. Include goal and phase, plan revision, approval reference and scope, owners, task results, evidence, unresolved risks, next action and completion acceptance. Keep the roadmap synchronized. Never infer approval from silence.
+
 ## 2026-12-28 - Stage 1 engineering setup
 
 Owner approval covers backup, annotated V1 tag, integration and setup branches, CI trigger changes, setup publication and verification. Merge and migration require separate approval.
@@ -8,3 +59,7 @@ Owner approval covers backup, annotated V1 tag, integration and setup branches, 
 - A01 verified a local backup of 26 uncommitted files and isolated chore/v2-engineering-setup in a separate worktree. Existing phase work stays outside this branch pending migration. The [roadmap](ROADMAP.md) tracks integrated work here. All 16 goals remain pending on this baseline.
 - CI-01: main-only branch filters left intermediate changes unchecked. Extend push coverage to develop/v2, goal, phase and setup branches. Check pull requests targeting main, develop/v2, goals and phases. Preserve the existing four jobs. Direct task pushes remain excluded.
 - Before integration verify the exact setup push SHA under the [publication gate](../../PLANS.md#publication-gate-for-every-accepted-phase). Record the run and job conclusions in the handoff. If checks fail, pause integration and investigate. No release merge is authorized.
+
+## 2026-12-29 - Phase B verification and publication gate
+
+A04 corrected B-T2 after 296/297 passed. The exhausted-cycle mock now supplies cycle_attempt 3 with its original assertions. A05 approved the correction. Final isolated regression passed 297 backend cases across 21 suites, seven additional PostgreSQL 16.16 tests, and the Nest build. Generated OpenAPI was unchanged on rerun. SDK compilation, 11 SDK tests, dashboard build, landing lint and build passed. The separate test-inclusive type check still reports the ten baseline diagnostics under A-T1. The dedicated database suite ran locally with simulated Redis and storage. Standard CI does not invoke it. See [the migration and cutover procedure](../decisions/ADR-014-job-cycle.md#rollout). Publication is authorized. Merge, deployment and Phase C are pending separate approval.

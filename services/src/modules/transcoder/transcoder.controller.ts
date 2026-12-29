@@ -16,6 +16,8 @@ import {
   ApiOperation,
   ApiOkResponse,
   ApiAcceptedResponse,
+  ApiConflictResponse,
+  ApiServiceUnavailableResponse,
   ApiBadRequestResponse,
   ApiUnauthorizedResponse,
   ApiNotFoundResponse,
@@ -100,7 +102,7 @@ export class TranscoderController {
     format: 'uuid',
   })
   @ApiAcceptedResponse({
-    description: 'Transcoding job enqueued in background processing queue',
+    description: 'Current dispatch confirmed, including an already queued attempt',
     type: TranscoderProcessResponseDto,
   })
   @ApiUnauthorizedResponse({
@@ -111,18 +113,19 @@ export class TranscoderController {
     description: 'Video record not found or not owned by user',
     type: ErrorResponseDto,
   })
+  @ApiConflictResponse({
+    description: 'Video is not eligible for dispatch',
+    type: ErrorResponseDto,
+  })
+  @ApiServiceUnavailableResponse({
+    description: 'Queue delivery could not be confirmed',
+    type: ErrorResponseDto,
+  })
   async triggerProcessing(
     @Param('videoId', new ParseUUIDPipe()) videoId: string,
     @CurrentUser('id') userId: string,
   ): Promise<TranscoderProcessResponseDto> {
-    await this.transcoderService.enqueueTranscodeJob({
-      videoId,
-      userId,
-      storageKey: `videos/${videoId}/raw.mp4`,
-      resolutions: ['720p'],
-      title: 'Manual Transcode',
-      slug: 'manual-transcode',
-    });
+    await this.transcoderService.enqueueManualTranscode(videoId, userId);
 
     return { status: 'enqueued', videoId };
   }

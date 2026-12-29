@@ -79,6 +79,9 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
       returning: jest.fn().mockImplementation(() =>
         Promise.resolve([
           {
+            storageKey: realVideoKey,
+            resolutions: ['720p', '360p'],
+            duration: 10,
             id: 'test-video-id-01',
             attempt: 1,
           },
@@ -86,6 +89,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
       ),
       select: jest.fn().mockReturnThis(),
       from: jest.fn().mockReturnThis(),
+      orderBy: jest.fn().mockReturnThis(),
       limit: jest.fn().mockImplementation((n?: number) => {
         if (n === 1) {
           return Promise.resolve([
@@ -178,6 +182,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'test-video-id-01',
+      attempt: 1,
+      jobId: 'vdr_job_test-video-id-01_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['720p', '360p'],
@@ -225,9 +231,12 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
   });
 
   it('should mark video as failed and release lock when given a non-existent or corrupt file', async () => {
+    mockDb.returning.mockResolvedValueOnce([{ id: 'corrupt-vid-id', storageKey: 'raw/non-existent-video.mp4', resolutions: ['720p'], duration: 1 }]);
     await expect(
       service.executeTranscoding({
         videoId: 'corrupt-vid-id',
+        attempt: 1,
+        jobId: 'vdr_job_corrupt-vid-id_1',
         userId: 'user-01',
         storageKey: 'raw/non-existent-video.mp4',
         resolutions: ['720p'],
@@ -263,6 +272,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     await expect(
       service.executeTranscoding({
         videoId: 'upload-fail-vid',
+        attempt: 1,
+        jobId: 'vdr_job_upload-fail-vid_1',
         userId: 'user-01',
         storageKey: realVideoKey,
         resolutions: ['360p'],
@@ -294,6 +305,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'concurrent-vid',
+      attempt: 1,
+      jobId: 'vdr_job_concurrent-vid_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['360p'],
@@ -315,6 +328,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     await service.executeTranscoding({
       videoId: 'lock-test-vid',
+      attempt: 1,
+      jobId: 'vdr_job_lock-test-vid_1',
       userId: 'user-01',
       storageKey: realVideoKey,
       resolutions: ['360p'],
@@ -338,6 +353,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
           id: 'stranded-vid-99',
           status: 'processing',
           attempt: 3,
+          cycle_attempt: 3,
           updated_at: new Date(Date.now() - 3600000), // 1 hour old
         },
       ]);

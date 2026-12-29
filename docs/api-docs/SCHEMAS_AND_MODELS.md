@@ -143,7 +143,7 @@ Request body for `POST /api/v1/videos/init`.
 | `includeWatermark` | `boolean` | No | Default: `false` | Custom watermark toggle |
 
 ### `CompleteVideoUploadDto`
-Request body for `POST /api/v1/videos/complete`.
+Request body for `POST /api/v1/videos/complete`. Lock admission timeout returns 503 with `ErrorResponseDto`. Recheck status before retrying. See [BUG-019](../bug-fixes/BUG-019-job-cycle.md).
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
@@ -190,7 +190,11 @@ Response for multipart chunk uploads (`ALL /api/v1/storage/mock-upload`).
 
 ## 7. Transcoding Engine Models
 
-Defined in [`services/src/modules/transcoder/dto/`](services/src/modules/transcoder/dto/).
+Defined in [`services/src/modules/transcoder/dto/`](../../services/src/modules/transcoder/dto/).
+
+### TranscoderProcessResponseDto
+
+`POST /api/v1/transcoder/process/:videoId` preserves the 202 body with required fields `status` (literal `enqueued`) and `videoId` (requested UUID). Acceptance confirms dispatch only. Internal [redelivery](../decisions/ADR-016-dispatch-recovery.md) preserves the identity. The worker reads source metadata from the database claim. The server uses the stored UUID internally. Missing or foreign videos return 404, ineligible videos 409 and unconfirmed publication 503. These errors use the documented `ErrorResponseDto`. See [manual dispatch outcomes](README.md#manual-dispatch-outcomes) and [ADR-013](../decisions/ADR-013-transcode-dispatch.md).
 
 ### `TranscoderWebhookDto`
 Signed payload posted to `POST /api/v1/transcoder/webhook`.
@@ -203,7 +207,7 @@ Signed payload posted to `POST /api/v1/transcoder/webhook`.
 | `renditions` | `string[]` | Yes | Transcoded ladders (e.g. `['720p', '1080p']`) |
 | `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
-| `attempt` | `number` | Yes | Monotonic execution attempt number (>= 1) |
+| `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. The [lease guard](../decisions/ADR-015-lease-ownership.md) also applies. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
 | `errorMessage` | `string` | No | Failure details if status is `'failed'` |
 
 ---
