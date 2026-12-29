@@ -410,6 +410,22 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Signed callbacks may finish an ownerless, leaseless processing attempt or one with an expired lease. Recovery requires an actual expired lease. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
 - **Graceful Shutdown & Child Process Await**: On `SIGTERM`/`SIGINT`, workers stop polling, issue `SIGTERM` to active FFmpeg child processes, await graceful termination (10s), escalate to `SIGKILL` if necessary, purge local scratch directories, and only then safely release Redis locks.
 
+#### Transcode failure decisions
+
+```mermaid
+flowchart TD
+    A[Storage or media error] --> B[Typed reason or unknown]
+    B --> C{Worker still authorized?}
+    C -->|Yes| D[Guarded failed write with safe summary]
+    C -->|No| E[Leave delivery for recovery]
+    F[Uncertain ready write] --> E
+    G[Eligible signed failure] --> H[Guarded failed write with external failure]
+    I[Policy tests] --> J[Preview delay, preserve or terminal]
+```
+
+The preview has no queue or database side effects. The worker still follows existing terminal and recovery paths. See [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md).
+
+
 ### 7.2 Visual Proof: Worker Transcoding Execution
 
 Terminal evidence from live background worker processing illustrates the Redis-backed transcoding lifecycle in action: Redis job claiming, FFprobe metadata extraction, dynamic H.264 profile/level calculation conforming to ITU-T Annex A, multi-rendition segment encoding, and database completion callbacks:

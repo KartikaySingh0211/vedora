@@ -10,9 +10,10 @@ After auditing a goal, create goal-X.Y.md here and link it below. Follow the roo
 - For each phase, give ID, outcome, dependencies, owners, exact paths, contracts, acceptance criteria, verification commands, risks and rollback
 - Human plan approval, authorized phase, revision and date
 - Results, outstanding issues, human completion acceptance and date
-- [Branch hierarchy](../../../PLANS.md#branch-hierarchy-and-integration), base and integrated SHAs, worktree ownership, explicit Git approvals, merge method and cleanup evidence
-- Published commit, GitHub Actions run URL, per-job conclusions, failure corrections and final verification status per [publication gate](../../../PLANS.md#publication-gate-for-every-accepted-phase)
+- Branch hierarchy from local PLANS.md, base and integrated SHAs, worktree ownership, explicit Git approvals, merge method and cleanup evidence
+- Published commit, GitHub Actions run URL, per-job conclusions, failure corrections and final verification status per local publication gate
 
 ## Plan index
 
-- [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 Phases A through C complete, Phase D awaits acceptance
+- [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 complete, integrated at 1b569bf
+- [1.2 · Retry strategies and dead-letter queue](goal-1.2.md) — v1 approved, Phase A awaits acceptance

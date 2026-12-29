@@ -1,3 +1,4 @@
+import { TranscodeFailure } from './retry-policy';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import * as cp from 'child_process';
@@ -227,7 +228,10 @@ export class FfmpegService {
    */
   async probeMedia(filePath: string): Promise<MediaProbeResult> {
     if (!fs.existsSync(filePath)) {
-      throw new Error(`Media file not found for probing`);
+      throw new TranscodeFailure(
+        'source_missing',
+        'Media file not found for probing',
+      );
     }
 
     const ffprobePath = this.getFfprobePath();
@@ -248,25 +252,20 @@ export class FfmpegService {
           ffprobePath,
           args,
           { timeout: 30000, maxBuffer: 10 * 1024 * 1024 },
-          (err, out, stderr) => {
-            if (err) {
-              const sanitizedStderr = stderr
-                ? stderr.replace(/[A-Za-z]:\\[^ \n\r]+/g, '[redacted_path]')
-                : err.message;
-              return reject(
-                new Error(
-                  `Failed to probe video file: ${sanitizedStderr.trim()}`,
-                ),
-              );
-            }
+          (err, out) => {
+            if (err) return reject(err);
             resolve(out);
           },
         );
       });
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.error(`Media probe execution failed: ${msg}`);
-      throw new Error(`Media probe failed: ${msg}`);
+      this.logger.error('Media probe execution failed');
+      // A non-zero probe exit alone does not prove corrupt input.
+      const code = (err as NodeJS.ErrnoException | null)?.code;
+      throw new TranscodeFailure(
+        code === 'ENOENT' || code === 'EACCES' ? 'configuration' : 'unknown',
+        'Media probe failed',
+      );
     }
 
     interface FfprobeRawOutput {
@@ -297,7 +296,8 @@ export class FfmpegService {
     const audioStream = streams.find((s) => s.codec_type === 'audio');
 
     if (!videoStream) {
-      throw new Error(
+      throw new TranscodeFailure(
+        'unsupported',
         'Invalid media file: no compatible video stream detected',
       );
     }
@@ -328,7 +328,10 @@ export class FfmpegService {
     const height = videoStream.height || 0;
 
     if (width <= 0 || height <= 0) {
-      throw new Error('Invalid media dimensions: zero or negative resolution');
+      throw new TranscodeFailure(
+        'invalid_media',
+        'Invalid media dimensions: zero or negative resolution',
+      );
     }
 
     const bitrate = parsed.format?.bit_rate
@@ -447,7 +450,10 @@ export class FfmpegService {
     const ffmpegPath = this.getFfmpegPath();
 
     if (!fs.existsSync(inputPath)) {
-      throw new Error(`Input file does not exist for transcoding`);
+      throw new TranscodeFailure(
+        'source_missing',
+        'Input file does not exist for transcoding',
+      );
     }
 
     if (!fs.existsSync(outputDir)) {
@@ -792,7 +798,7 @@ export class FfmpegService {
         child.kill('SIGTERM');
       } catch (err: unknown) {
         this.logger.warn(
-          `Failed to send SIGTERM to FFmpeg process ${child.pid}: ${(err as Error).message}`,
+          `Failed to send SIGTERM to FFmpeg process ${child.pid}`,
         );
       }
 
@@ -838,21 +844,18 @@ export class FfmpegService {
         this.activeProcesses.set(processKey, child);
       }
 
-      let stderrOutput = '';
-      child.stderr.on('data', (chunk: Buffer) => {
-        stderrOutput += chunk.toString();
-        // Keep only trailing 2KB of stderr to prevent buffer bloat
-        if (stderrOutput.length > 2048) {
-          stderrOutput = stderrOutput.substring(stderrOutput.length - 2048);
-        }
-      });
+      // Drain stderr without retaining paths, command arguments or provider text.
+      child.stderr.resume();
 
       let isTerminated = false;
       const timer = setTimeout(() => {
         isTerminated = true;
         child.kill('SIGKILL');
         reject(
-          new Error(`FFmpeg process timed out after ${timeoutMs / 1000}s`),
+          new TranscodeFailure(
+            'unknown',
+            `FFmpeg process timed out after ${timeoutMs / 1000}s`,
+          ),
         );
       }, timeoutMs);
 
@@ -862,7 +865,15 @@ export class FfmpegService {
           if (processKey) {
             this.activeProcesses.delete(processKey);
           }
-          reject(new Error(`Failed to start FFmpeg: ${err.message}`));
+          reject(
+            new TranscodeFailure(
+              (err as NodeJS.ErrnoException).code === 'ENOENT' ||
+                (err as NodeJS.ErrnoException).code === 'EACCES'
+                ? 'configuration'
+                : 'unknown',
+              'Failed to start FFmpeg',
+            ),
+          );
         }
       });
 
@@ -876,13 +887,10 @@ export class FfmpegService {
         if (code === 0) {
           resolve();
         } else {
-          // Sanitize internal filesystem paths from error
-          const sanitized = stderrOutput
-            .replace(/[A-Za-z]:\\[^ \n\r]+/g, '[redacted_path]')
-            .trim();
           reject(
-            new Error(
-              `FFmpeg failed with exit code ${code}: ${sanitized || 'Unknown error'}`,
+            new TranscodeFailure(
+              'unknown',
+              `FFmpeg failed with exit code ${code}`,
             ),
           );
         }
