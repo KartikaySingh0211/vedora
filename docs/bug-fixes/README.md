@@ -29,7 +29,8 @@ This directory serves as the centralized, immutable engineering ledger for all b
 | [BUG-019](./BUG-019-job-cycle.md) | 2026-12-28 | Backend / Videos and transcoder | Critical | Execution identity reuse and concurrent completion side effects | Phase B integrated |
 | [BUG-020](./BUG-020-lease-ownership.md) | 2026-12-29 | Backend / Transcoder | High | Stale worker and recovery writes, leaked ownership | Phase C integrated |
 | [BUG-021](./BUG-021-dispatch-recovery.md) | 2026-12-29 | Backend / Transcoder | High | Interrupted dispatches, stale snapshots and delivery metadata | Integrated in Goal 1.1 |
-| [BUG-022](./BUG-022-transcode-failure-policy.md) | 2026-12-29 | Backend / Transcoder and storage | High | Failure classification, sensitive diagnostics and failed local writes | Phase A focused verification passed, acceptance pending |
+| [BUG-022](./BUG-022-transcode-failure-policy.md) | 2026-12-29 | Backend / Transcoder and storage | High | Failure classification, sensitive diagnostics and failed local writes | Phase A accepted |
+| [BUG-023](./BUG-023-retry-storage.md) | 2026-12-30 | Backend / PostgreSQL | High | Missing retry storage and generated reason check parameters | Storage verified locally, acceptance pending |
 
 ---
 

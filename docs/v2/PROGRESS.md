@@ -1,14 +1,22 @@
 # Vedora V2 progress
 
-Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phase A is authorized through publication only. The other 14 goals are pending.
+Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phase A is accepted. Phase B is authorized through publication only. The other 14 goals are pending.
 
 ## Execution history
+
+### Goal 1.2 Phase B
+
+2026-12-30 - A01 assembled the Phase B changes on `phase/v2-1.2-b-retry-storage` in `vedora-worktrees/v2-1.2-b-retry-storage` from `feat/v2-1.2-retry-dlq` at [c8a2e16](https://github.com/KartikaySingh0211/vedora/commit/c8a2e1606a30421c33c8e8be430f43b7cea57565). Owner approval covers implementation, checks, commit, push and CI. Merge and Phase C require separate approval.
+
+A02 added [storage only](../decisions/ADR-018-retry-storage.md) and corrected [12B-Q1](../bug-fixes/BUG-023-retry-storage.md). A04 passed 180 focused and 29 integrated tests. A05 passed independent review. A06 updated the guides and [engineering log](../ENGINEERING_LOG.md#goal-12-phase-b). Scheduling and terminal evidence writes remain inactive.
 
 ### Goal 1.2 Phase A
 
 2026-12-29 - The owner approved [revision 1](plans/goal-1.2.md), including implementation and publication of A only. A01 created `feat/v2-1.2-retry-dlq` at [1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea) and `phase/v2-1.2-a-failure-policy` in `vedora-worktrees/v2-1.2-a-failure-policy`. The worktree includes the earlier audit and Goal 1.1 completion records.
 
 A02 implemented classification and bounded diagnostics. A04 verified 180 focused and 230 transcoder tests with overlap. A05 passed the integrated review including storage fallback. A06 reconciled the [incident](../bug-fixes/BUG-022-transcode-failure-policy.md), [decision](../decisions/ADR-017-transcode-failure-policy.md) and affected guides. A01 records [final evidence](../ENGINEERING_LOG.md#goal-12-phase-a). No merge or Phase B authorization.
+
+The owner subsequently accepted A and approved the squash merge in [PR #8](https://github.com/KartikaySingh0211/vedora/pull/8) from [cd87e00](https://github.com/KartikaySingh0211/vedora/commit/cd87e00ef16349e0672fbe753b68d733dcf7cfd1) to [c8a2e16](https://github.com/KartikaySingh0211/vedora/commit/c8a2e1606a30421c33c8e8be430f43b7cea57565). Backend, SDK, dashboard and landing passed on [push](https://github.com/KartikaySingh0211/vedora/actions/runs/52536675395), [PR](https://github.com/KartikaySingh0211/vedora/actions/runs/52537475153) and [integration](https://github.com/KartikaySingh0211/vedora/actions/runs/52537919759). Approved cleanup verified equal trees, synchronized the goal and removed the phase refs and worktree. Original planning files remain in the primary checkout.
 
 ### 2026-12-29 - Goal 1.2 audit
 

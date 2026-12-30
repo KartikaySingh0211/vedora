@@ -57,6 +57,13 @@
       "when": 1798461271750,
       "tag": "0007_job_cycle",
       "breakpoints": true
+    },
+    {
+      "idx": 8,
+      "version": "7",
+      "when": 1798553706708,
+      "tag": "0008_transcode_retry",
+      "breakpoints": true
     }
   ]
 }

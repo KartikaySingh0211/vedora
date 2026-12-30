@@ -9,6 +9,7 @@ import {
   bigint,
   jsonb,
   index,
+  primaryKey,
   check,
 } from 'drizzle-orm/pg-core';
 
@@ -103,6 +104,8 @@ export const videos = pgTable(
       .notNull(),
     enqueued_at: timestamp('enqueued_at', { withTimezone: true }),
     heartbeat_lease: timestamp('heartbeat_lease', { withTimezone: true }),
+    // Null keeps existing dispatch semantics. Phase B does not schedule work.
+    retry_at: timestamp('retry_at', { withTimezone: true }),
     last_error: text('last_error'),
     created_at: timestamp('created_at', { withTimezone: true })
       .defaultNow()
@@ -116,10 +119,116 @@ export const videos = pgTable(
       'videos_job_cycle_check',
       sql`(${table.attempt} = 0 AND ${table.cycle_attempt} = 0 AND ${table.status} IN ('uploading', 'uploaded') AND ${table.enqueue_state} = 'pending') OR (${table.cycle_attempt} BETWEEN 1 AND 3 AND ${table.attempt} >= ${table.cycle_attempt} AND ${table.status} <> 'uploading')`,
     ),
+    check(
+      'videos_retry_at_check',
+      sql`${table.retry_at} IS NULL OR (
+        isfinite(${table.retry_at}) AND ${table.status} = 'uploaded'
+        AND ${table.enqueue_state} = 'pending' AND ${table.cycle_attempt} >= 2
+        AND ${table.active_job_id} IS NULL AND ${table.heartbeat_lease} IS NULL
+        AND ${table.enqueued_at} IS NULL
+      )`,
+    ),
+    index('videos_retry_due_idx')
+      .on(table.retry_at, table.id)
+      .where(sql`${table.retry_at} IS NOT NULL`),
     index('videos_user_id_idx').on(table.user_id),
     index('videos_playlist_id_idx').on(table.playlist_id),
     index('videos_status_idx').on(table.status),
     index('videos_enqueue_state_idx').on(table.enqueue_state),
+  ],
+);
+
+// No free-text diagnostics or queue payloads. Preserve causes even when the
+// video's mutable last_error is cleared. Non-execution failures are excluded.
+const terminalReasons = [
+  'timeout',
+  'reset',
+  'throttled',
+  'provider_unavailable',
+  'source_missing',
+  'configuration',
+  'unknown',
+  'invalid_media',
+  'unsupported',
+  'callback',
+  'lease_expired',
+] as const;
+
+export const transcode_dead_letters = pgTable(
+  'transcode_dead_letters',
+  {
+    video_id: uuid('video_id')
+      .notNull()
+      .references(() => videos.id, { onDelete: 'cascade' }),
+    attempt: integer('attempt').notNull(),
+    cycle_attempt: integer('cycle_attempt').notNull(),
+    origin: text('origin', { enum: ['worker', 'callback', 'sweeper'] }).notNull(),
+    reason: text('reason', { enum: terminalReasons }).notNull(),
+    created_at: timestamp('created_at', { withTimezone: true })
+      .default(sql`clock_timestamp()`)
+      .notNull(),
+    resolved_at: timestamp('resolved_at', { withTimezone: true }),
+    replacement_attempt: integer('replacement_attempt'),
+  },
+  (table) => [
+    // The leading video_id also supports cascading deletes.
+    primaryKey({ columns: [table.video_id, table.attempt] }),
+    check(
+      'transcode_dead_letters_cycle_check',
+      sql`${table.cycle_attempt} BETWEEN 1 AND 3 AND ${table.attempt} >= ${table.cycle_attempt}`,
+    ),
+    check(
+      'transcode_dead_letters_origin_check',
+      sql`${table.origin} IN ('worker', 'callback', 'sweeper')`,
+    ),
+    // These are static DDL literals. Drizzle otherwise emits unbound parameters.
+    check(
+      'transcode_dead_letters_reason_check',
+      sql`${table.reason} IN (${sql.join(terminalReasons.map((reason) => sql`${reason}`), sql`, `)})`.inlineParams(),
+    ),
+    check(
+      'transcode_dead_letters_resolution_check',
+      sql`isfinite(${table.created_at}) AND (
+        (${table.resolved_at} IS NULL AND ${table.replacement_attempt} IS NULL)
+        OR (${table.resolved_at} IS NOT NULL AND isfinite(${table.resolved_at})
+          AND ${table.resolved_at} >= ${table.created_at}
+          AND ${table.replacement_attempt} IS NOT NULL
+          AND ${table.replacement_attempt} = ${table.attempt}::bigint + 1)
+      )`,
+    ),
+    index('transcode_dead_letters_open_idx')
+      .on(table.created_at, table.video_id, table.attempt)
+      .where(sql`${table.resolved_at} IS NULL`),
+    index('transcode_dead_letters_retention_idx')
+      .on(table.resolved_at, table.video_id, table.attempt)
+      .where(sql`${table.resolved_at} IS NOT NULL`),
+  ],
+);
+
+export const transcode_quarantine = pgTable(
+  'transcode_quarantine',
+  {
+    digest: text('digest').notNull(),
+    source: text('source', { enum: ['queue', 'processing'] }).notNull(),
+    reason: text('reason', { enum: ['malformed'] }).notNull(),
+    created_at: timestamp('created_at', { withTimezone: true })
+      .default(sql`clock_timestamp()`)
+      .notNull(),
+  },
+  (table) => [
+    primaryKey({ columns: [table.digest, table.source, table.reason] }),
+    check(
+      'transcode_quarantine_digest_check',
+      sql`${table.digest} ~ '^[0-9a-f]{64}$'`,
+    ),
+    check(
+      'transcode_quarantine_source_check',
+      sql`${table.source} IN ('queue', 'processing')`,
+    ),
+    check('transcode_quarantine_reason_check', sql`${table.reason} = 'malformed'`),
+    check('transcode_quarantine_time_check', sql`isfinite(${table.created_at})`),
+    index('transcode_quarantine_retention_idx')
+      .on(table.created_at, table.digest, table.source, table.reason),
   ],
 );
 

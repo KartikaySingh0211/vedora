@@ -311,6 +311,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-015](docs/decisions/ADR-015-lease-ownership.md)** | Worker ownership and signed results | Verify exact job IDs and account for lease expiry. See [BUG-020](docs/bug-fixes/BUG-020-lease-ownership.md). |
 | **[ADR-016](docs/decisions/ADR-016-dispatch-recovery.md)** | Interrupted dispatch recovery | Match exact deliveries, replay guarded reservations and use stored media fields. |
 | **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
+| **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. Scheduling remains inactive. |
 
 ---
 

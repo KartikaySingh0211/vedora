@@ -425,6 +425,18 @@ flowchart TD
 
 The preview has no queue or database side effects. The worker still follows existing terminal and recovery paths. See [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md).
 
+**Phase B storage relationships**. Migration 0008 must precede application rollout. Arrows describe schema relationships and helper capabilities only. No live worker or callback invokes these helpers yet.
+
+```mermaid
+flowchart LR
+    V["videos"] -->|nullable retry_at| I["Partial due index"]
+    V -->|delete cascades| L["transcode_dead_letters"]
+    T["Caller transaction"] -->|record or resolve| L
+    T -->|deduplicate by digest, source and reason| Q["transcode_quarantine"]
+```
+
+See [ADR-018](decisions/ADR-018-retry-storage.md) for deployment and rollback and [BUG-023](bug-fixes/BUG-023-retry-storage.md) for migration evidence.
+
 
 ### 7.2 Visual Proof: Worker Transcoding Execution
 
