@@ -1,0 +1,71 @@
+# Transcode dead-letter review
+
+[Goal 1.2 D](plans/goal-1.2.md) · [ADR-020](../decisions/ADR-020-dlq-operations.md) · [BUG-025](../bug-fixes/BUG-025-dlq-operations.md)
+
+Use a read-only PostgreSQL role on a database with migration 0008. Keep identifiers inside the authorized operator session. Share aggregate counts and reason codes only. Never export payloads, digests, storage keys, owner tokens or credentials. This procedure grants no deployment or activation approval. Both `TRANSCODE_RETRY_ENABLED` and `TRANSCODE_DLQ_PURGE_ENABLED` default off.
+
+## Measure the backlog
+
+Use one short repeatable-read, read-only transaction for a consistent report. Close it promptly. An empty ledger can also mean the writer is disabled or that the failures predate activation. Check writer configuration before interpreting a zero count.
+
+```sql
+SELECT count(*) AS open_count,
+       statement_timestamp() - min(created_at) AS oldest_open_age
+FROM transcode_dead_letters
+WHERE resolved_at IS NULL;
+```
+
+```sql
+SELECT reason, count(*) AS open_count
+FROM transcode_dead_letters
+WHERE resolved_at IS NULL
+GROUP BY reason ORDER BY reason;
+```
+
+```sql
+SELECT source, reason, count(*) AS distinct_faults,
+       statement_timestamp() - min(created_at) AS oldest_age
+FROM transcode_quarantine
+GROUP BY source, reason ORDER BY source, reason;
+```
+
+Quarantine counts all retained distinct evidence keys, including entries older than seven days when purge is paused or delayed. Repeated acknowledgments do not refresh the timestamp. There is no reliable video identity for a malformed entry. Never replay or attribute it. Investigate producer format and connectivity using sanitized diagnostics.
+
+## Page through open attempts
+
+Run the first page once. Keep all six fractional digits in the UTC cursor. Do not round-trip the timestamp through a millisecond date object.
+
+```sql
+SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,
+       video_id, attempt, cycle_attempt, origin, reason
+FROM transcode_dead_letters
+WHERE resolved_at IS NULL
+ORDER BY created_at, video_id, attempt
+LIMIT 50;
+```
+
+Bind the last row's `cursor_time`, `video_id` and `attempt` as `$1`, `$2` and `$3` in a parameterized client. Repeat until empty. Equal timestamps are ordered by UUID and attempt. Start a new report from page one after the snapshot closes.
+
+```sql
+SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_time,
+       video_id, attempt, cycle_attempt, origin, reason
+FROM transcode_dead_letters
+WHERE resolved_at IS NULL
+  AND (created_at, video_id, attempt) > ($1::timestamptz, $2::uuid, $3::integer)
+ORDER BY created_at, video_id, attempt
+LIMIT 50;
+```
+
+## Decide whether to retry
+
+1. Confirm the cause has cleared. Check source mapping and media for permanent failures, provider health for transient errors, and worker health for expired leases. Escalate unknown and callback failures for investigation. Never change ledger rows, enqueue a stored payload or bulk replay.
+2. Only the current authenticated owner can request [a single retry](../api-docs/README.md) through `POST /api/v1/videos/:id/retry`. Refresh status first. A successful reservation starts a fresh cycle using current metadata and resolves the matching open attempt in the same transaction. HTTP 200 can precede confirmed queue delivery. Do not resubmit on a delayed push.
+3. On 400 refresh state and check for a competing retry, missing source or exhausted identity. A 404 conceals foreign or missing videos. Stop and verify access through normal channels. Never bypass ownership checks. For an uncertain response, inspect current state before requesting further action.
+
+## Retention and rollback
+
+With retry handling enabled, both the poller and sweeper persist evidence before removing malformed processing entries. A failed write leaves the copy for reconciliation. After an unconfirmed removal, restore Redis availability and let recovery deduplicate the next observation. With retry handling disabled the prior discard behavior remains.
+
+Only when both switches equal `true` do workers and monoliths attempt cleanup each minute. Each invocation removes at most 100 resolved records older than 720 hours since resolution and 100 quarantine records older than 168 hours since creation. Backlogs and locks can extend retention. Open attempts remain until resolution or video deletion. Deleting a video cascades its history.
+
+If retention appears incorrect, disable purge first across workers, allow any in-flight statement to finish and recheck counts. Deletions cannot be undone by changing a switch. Preserve open attempts, reconcile by video and attempt and follow [the scheduler rollback procedure](../decisions/ADR-019-retry-scheduling.md) before reverting writers. Drain consumers before disabling quarantine to avoid losing pending evidence.

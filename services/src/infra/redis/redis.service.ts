@@ -333,9 +333,8 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown, IRedis
     if (!this.client || !this.isConnected) return 0;
     try {
       return await this.client.lrem(key, count, value);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      this.logger.warn(`Redis LREM failed: ${msg}`);
+    } catch {
+      this.logger.warn('Redis LREM failed. Removal unconfirmed.');
       return 0;
     }
   }

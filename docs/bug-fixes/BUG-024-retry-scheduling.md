@@ -1,6 +1,6 @@
 # BUG-024 - Retry admission, unusable sources and terminal history
 
-2026-12-30 · Backend / transcoder, videos and Redis · High · Resolved in the Phase C candidate, acceptance pending.
+2026-12-30 · Backend / transcoder, videos and Redis · High · Resolved and [integrated in Phase C](../v2/PROGRESS.md#goal-12-phase-c). [BUG-025](BUG-025-dlq-operations.md) follows the operator controls.
 
 ## 1. Symptoms and error log
 

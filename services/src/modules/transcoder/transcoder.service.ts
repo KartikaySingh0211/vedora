@@ -1,5 +1,9 @@
 import { TranscodeFailure, classifyFailure, failureSummary } from './retry-policy';
-import { commitFailure } from './retry-store';
+import {
+  commitFailure,
+  purgeExpiredEvidence,
+  recordQuarantine,
+} from './retry-store';
 import {
   BadRequestException,
   ConflictException,
@@ -74,6 +78,10 @@ export const RENDITION_LADDER: Record<string, RenditionConfig> =
 
 export const QUEUE_KEY = 'vedora:transcode:queue';
 export const PROCESSING_QUEUE_KEY = 'vedora:transcode:processing';
+
+// A dispatched video ID comes from a PostgreSQL UUID. Reject arbitrary
+// strings before they can reach lock names, filesystem paths or log messages.
+const videoUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 // Version the observation, including sub-millisecond timestamp changes that
 // would be lost if a JS Date were bound back into a predicate.
@@ -325,6 +333,23 @@ export class TranscoderService implements OnModuleInit {
     return 'queued';
   }
 
+  async purgeExpiredEvidence() {
+    if (this.isShuttingDown) return { resolved: 0, quarantine: 0 };
+    return purgeExpiredEvidence(this.db);
+  }
+
+  private async retireMalformed(raw: string) {
+    if (retryEnabled()) {
+      // RPOPLPUSH already moved the copy. Both worker and recovery observe
+      // the same processing source, even if the first LREM was inconclusive.
+      // A duplicate insert also confirms durable evidence. A rejected commit
+      // must reach the caller's handoff guard without acknowledging Redis.
+      await this.db.transaction((tx) => recordQuarantine(tx, 'processing', raw));
+    }
+    const removed = await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
+    if (!removed) this.logger.warn('Malformed delivery removal unconfirmed.');
+  }
+
   /**
    * Pick up and process queued transcoding jobs with bounded concurrency and at-least-once delivery.
    * Atomically claims job from QUEUE_KEY to PROCESSING_QUEUE_KEY via RPOPLPUSH.
@@ -345,12 +370,13 @@ export class TranscoderService implements OnModuleInit {
       );
       if (raw == null) return false;
       moved = true;
-      const job = parseDelivery(raw);
-      if (!job) {
-        this.logger.warn('Discarding malformed transcode delivery.');
-        await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
+      const job = parseDelivery(raw, retryEnabled());
+      if (!job || (retryEnabled() && !videoUuid.test(job.videoId))) {
+        await this.retireMalformed(raw);
         return false;
       }
+      // A legacy hint is useful only to reconciliation. Never claim it.
+      if (!job.jobId) return false;
       if (this.isShuttingDown) return false; // recover the in-flight copy
       this.activeVideoId = job.videoId;
       let released = false;
@@ -1248,9 +1274,8 @@ export class TranscoderService implements OnModuleInit {
     const job = parseDelivery(raw, true);
     const acknowledge = () =>
       this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
-    if (!job) {
-      this.logger.warn('Discarding malformed processing entry.');
-      await acknowledge();
+    if (!job || (retryEnabled() && !videoUuid.test(job.videoId))) {
+      await this.retireMalformed(raw);
       return;
     }
     if (await this.redisService.get(CACHE_KEYS.transcodeLock(job.videoId)))
@@ -1277,7 +1302,8 @@ export class TranscoderService implements OnModuleInit {
       row = await load();
     } catch (err: unknown) {
       const failure = err as { code?: string; cause?: { code?: string } };
-      if ((failure?.cause?.code ?? failure?.code) !== '22P02') throw err;
+      if (retryEnabled() || (failure?.cause?.code ?? failure?.code) !== '22P02')
+        throw err;
       await acknowledge();
       return;
     }
