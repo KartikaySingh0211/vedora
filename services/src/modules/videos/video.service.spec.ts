@@ -344,6 +344,44 @@ describe('VideoService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
+    it('does not resolve an open letter or publish when another retry wins', async () => {
+      const failed = { ...sampleDbVideo, status: 'failed', attempt: 6 };
+      mockDb.limit.mockResolvedValueOnce([failed]);
+      mockTx.returning.mockResolvedValueOnce([]);
+      await expect(service.retryTranscode(failed.id, failed.user_id)).rejects.toThrow(
+        BadRequestException,
+      );
+      expect(mockTx.update).toHaveBeenCalledTimes(1);
+      expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
+    });
+
+    it('publishes the current source and fresh identity only after resolution', async () => {
+      const failed = { ...sampleDbVideo, status: 'failed', attempt: 6 };
+      const replacement = {
+        ...failed,
+        attempt: 7,
+        cycle_attempt: 1,
+        status: 'uploaded',
+        storage_key: 'current-source.mp4',
+        last_error: null,
+      };
+      mockDb.limit.mockResolvedValueOnce([failed]);
+      mockTx.returning
+        .mockResolvedValueOnce([replacement])
+        .mockResolvedValueOnce([{ id: failed.id }]);
+      await service.retryTranscode(failed.id, failed.user_id);
+      expect(mockTx.set).toHaveBeenLastCalledWith({
+        resolved_at: expect.anything(),
+        replacement_attempt: 7,
+      });
+      expect(mockTranscoderService.enqueueTranscodeJob).toHaveBeenCalledWith(
+        expect.objectContaining({ storageKey: replacement.storage_key, attempt: 7 }),
+      );
+      expect(mockTx.returning.mock.invocationCallOrder[1]).toBeLessThan(
+        mockTranscoderService.enqueueTranscodeJob.mock.invocationCallOrder[0],
+      );
+    });
+
     it('does not publish if resolving the terminal attempt fails', async () => {
       const failed = { ...sampleDbVideo, status: 'failed', attempt: 3 };
       mockDb.limit.mockResolvedValueOnce([failed]);

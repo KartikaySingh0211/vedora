@@ -1,6 +1,6 @@
 # ADR-019 - Guarded transcode retries and terminal evidence
 
-2026-12-30 · [Goal 1.2 Phase C](../v2/plans/goal-1.2.md) · Implemented for verification, disabled by default. [BUG-024](../bug-fixes/BUG-024-retry-scheduling.md) records the defects and evidence.
+2026-12-30 · [Goal 1.2 Phase C](../v2/plans/goal-1.2.md) · Integrated, disabled by default. [ADR-020](ADR-020-dlq-operations.md) extends this design with quarantine and retention. [BUG-024](../bug-fixes/BUG-024-retry-scheduling.md) records the defects and evidence.
 
 ## Decision
 

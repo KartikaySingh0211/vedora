@@ -327,6 +327,8 @@ The owner may retry a failed video. A 200 response returns the reserved video wi
 
 [Automatic scheduling](../decisions/ADR-019-retry-scheduling.md) defaults off. An uploaded video awaiting a deadline remains ineligible for owner retry (400). A successful retry starts a fresh cycle and resolves any matching open terminal record in one transaction, even during a pause. A [rejected source mapping](../bug-fixes/BUG-024-retry-scheduling.md) leaves the failed attempt and open history intact. Refresh status and correct the source before retrying.
 
+[Dead-letter review](../v2/transcode-dlq-runbook.md) is read-only. Only the current owner can request a retry. Concurrent requests have one reservation winner. The application uses current metadata and preserves earlier resolutions. No public list, bulk replay or quarantine endpoint exists. [ADR-020](../decisions/ADR-020-dlq-operations.md) covers retention and [BUG-025](../bug-fixes/BUG-025-dlq-operations.md) documents failed removal and redaction tests.
+
 #### `GET /api/v1/videos`
 - **Summary**: List all videos for authenticated caller.
 - **Query Parameter**: `playlistId` (optional UUID filter).

@@ -429,14 +429,20 @@ flowchart TD
 
 This diagram shows the enabled path. With the default setting, the worker retains existing failure and expiry behavior. Paused deadlines remain protected. Owner retry checks the source before resolving evidence in both modes. See [ADR-019](decisions/ADR-019-retry-scheduling.md) and [BUG-024](bug-fixes/BUG-024-retry-scheduling.md) for admission, reconnects and rollback. [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md) explain the original classification.
 
-**Phase B storage relationships**. Migration 0008 must precede application rollout. Phase C connects deadlines and terminal records. Quarantine remains a storage helper pending Phase D.
+**Retry storage and operator controls**. Migration 0008 must precede application rollout. [ADR-020](decisions/ADR-020-dlq-operations.md) covers the enabled path below. Both switches default off. The [operator runbook](v2/transcode-dlq-runbook.md) covers review and rollback. [BUG-025](bug-fixes/BUG-025-dlq-operations.md) records the failed acknowledgment and redaction checks.
 
 ```mermaid
 flowchart LR
     V["videos"] -->|nullable retry_at| I["Partial due index"]
     V -->|delete cascades| L["transcode_dead_letters"]
     T["Caller transaction"] -->|record or resolve| L
+    P["Malformed processing copy"] --> T
     T -->|deduplicate by digest, source and reason| Q["transcode_quarantine"]
+    Q -->|after commit| A["Remove one processing copy"]
+    A -->|unconfirmed| R["Reconcile remaining copies"]
+    T -->|quarantine write fails| R
+    W["Worker retention tick with both switches"] -->|resolved older than 720 hours| L
+    W -->|older than 168 hours| Q
 ```
 
 See [ADR-018](decisions/ADR-018-retry-storage.md) for deployment and rollback and [BUG-023](bug-fixes/BUG-023-retry-storage.md) for migration evidence.

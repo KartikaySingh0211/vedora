@@ -1,3 +1,5 @@
+import { Logger } from '@nestjs/common';
+import { TranscoderProcessor } from '../src/modules/transcoder/transcoder.processor';
 import {
   MAX_ATTEMPT,
   deadlineGuard,
@@ -868,6 +870,299 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       } finally {
         client?.disconnect();
       }
+    });
+
+    describe('Goal 1.2 D dead-letter operations', () => {
+      const original = process.env;
+      const marker = 'synthetic-sensitive-' + randomUUID();
+      const letters = async () =>
+        (
+          await pool.query(
+            'SELECT * FROM transcode_dead_letters ORDER BY attempt',
+          )
+        ).rows;
+      const quarantine = async () =>
+        (await pool.query('SELECT * FROM transcode_quarantine')).rows;
+      const copies = () => client.lrange(PROCESSING_QUEUE_KEY, 0, -1);
+      const digest = (raw: string) =>
+        createHash('sha256').update(raw).digest('hex');
+      const enablePurge = () => {
+        process.env.TRANSCODE_DLQ_PURGE_ENABLED = 'true';
+      };
+      beforeEach(() => {
+        process.env = { ...original, TRANSCODE_RETRY_ENABLED: 'true' };
+        delete process.env.TRANSCODE_DLQ_PURGE_ENABLED;
+      });
+      afterEach(() => {
+        process.env = original;
+        jest.restoreAllMocks();
+      });
+
+      it('keeps failures open until one current owner wins, preserving earlier history and using fresh metadata', async () => {
+        const id = await reserve(3);
+        await processing(id, true);
+        const service = makeWorker();
+        const owner = new VideoService(db, storage as any, service);
+        await expect(
+          service.markWorkerJobFailed(id, new Error(marker), 3, 'owner'),
+        ).resolves.toBe(true);
+        const open = await letters();
+        expect(open).toEqual([
+          expect.objectContaining({
+            attempt: 3,
+            reason: 'unknown',
+            resolved_at: null,
+          }),
+        ]);
+        expect(JSON.stringify(open)).not.toContain(marker);
+        expect((await read(id)).last_error).not.toContain(marker);
+        await service.dispatchDueRetries();
+        await service.recoverStuckJobs();
+        expect(await queued()).toEqual([]);
+        await pool.query(
+          "UPDATE videos SET user_id='current', storage_key='fresh.mp4' WHERE id=$1",
+          [id],
+        );
+        await expect(owner.retryTranscode(id, 'owner')).rejects.toMatchObject({
+          status: 404,
+        });
+        expect(await letters()).toEqual(open);
+        expect(await queued()).toEqual([]);
+        const results = await Promise.allSettled([
+          owner.retryTranscode(id, 'current'),
+          owner.retryTranscode(id, 'current'),
+        ]);
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        expect(results.filter((r) => r.status === 'rejected')).toEqual([
+          expect.objectContaining({
+            reason: expect.objectContaining({ status: 400 }),
+          }),
+        ]);
+        expect(await queued()).toEqual([
+          expect.objectContaining({
+            videoId: id,
+            userId: 'current',
+            storageKey: 'fresh.mp4',
+            attempt: 4,
+            jobId: dispatchId(id, 4),
+          }),
+        ]);
+        const resolved = await letters();
+        expect(resolved).toEqual([
+          {
+            ...open[0],
+            resolved_at: expect.any(Date),
+            replacement_attempt: 4,
+          },
+        ]);
+        await processing(id, true);
+        await service.markWorkerJobFailed(id, new Error(marker), 4, 'owner');
+        expect(await letters()).toEqual([
+          resolved[0],
+          expect.objectContaining({ attempt: 4, resolved_at: null }),
+        ]);
+        await pool.query('DELETE FROM videos WHERE id=$1', [id]);
+        expect(await letters()).toEqual([]);
+      });
+
+      it('commits digest-only evidence before removal and deduplicates a failed acknowledgment across worker and sweep', async () => {
+        const id = await reserve();
+        const before = await read(id);
+        const raw = JSON.stringify({ ...payload(id), jobId: marker });
+        const remove = jest.spyOn(adapter, 'lrem');
+        let atRemoval: unknown[] = [];
+        remove.mockImplementationOnce(async () => {
+          atRemoval = await quarantine();
+          throw new Error(marker);
+        });
+        await client.rpush(QUEUE_KEY, raw);
+        await makeWorker().processNextJob();
+        expect(atRemoval).toEqual([
+          {
+            digest: digest(raw),
+            created_at: expect.any(Date),
+            source: 'processing',
+            reason: 'malformed',
+          },
+        ]);
+        expect(await copies()).toEqual([raw]);
+        await client.rpush(PROCESSING_QUEUE_KEY, raw);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual(atRemoval);
+        expect(await letters()).toEqual([]);
+        expect(await read(id)).toEqual(before);
+        expect(await queued()).toEqual([]);
+      });
+
+      it('retains malformed copies during evidence write failures, then quarantines without replay or raw logging', async () => {
+        const raw = '{' + marker;
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+        await pool.query('ALTER TABLE transcode_quarantine RENAME TO paused');
+        await client.rpush(QUEUE_KEY, raw);
+        const service = makeWorker();
+        await service.processNextJob();
+        expect(await copies()).toEqual([raw]);
+        await service.recoverStuckJobs();
+        expect(await copies()).toEqual([raw]);
+        await pool.query('ALTER TABLE paused RENAME TO transcode_quarantine');
+        await service.recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest(raw) }),
+        ]);
+        expect(await queued()).toEqual([]);
+        expect(
+          JSON.stringify([warn.mock.calls, error.mock.calls, log.mock.calls]),
+        ).not.toContain(marker);
+      });
+
+      it('quarantines invalid UUIDs before lock acquisition and distinguishes obsolete and legacy deliveries', async () => {
+        const id = await reserve(2);
+        await processing(id, true);
+        const current = await read(id);
+        const invalid = JSON.stringify(payload(marker));
+        const legacy = JSON.stringify({
+          videoId: id,
+          attempts: 2,
+          storageKey: 'raw.mp4',
+          resolutions: ['720p'],
+        });
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+        const lock = jest.spyOn(adapter, 'setnxWithExpiry');
+        await client.rpush(QUEUE_KEY, invalid);
+        await makeWorker().processNextJob();
+        expect(lock).not.toHaveBeenCalled();
+        expect(await copies()).toEqual([]);
+        await client.rpush(
+          PROCESSING_QUEUE_KEY,
+          invalid,
+          JSON.stringify(payload(id, 1)),
+          legacy,
+        );
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([legacy]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest(invalid) }),
+        ]);
+        expect(await read(id)).toEqual(current);
+        expect(
+          JSON.stringify([warn.mock.calls, error.mock.calls, log.mock.calls]),
+        ).not.toContain(marker);
+      });
+
+      it('does not expose raw Redis removal errors and retains evidence for retry', async () => {
+        const raw = '{' + marker;
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        jest.spyOn(client, 'lrem').mockRejectedValueOnce(new Error(marker));
+        await client.rpush(QUEUE_KEY, raw);
+        await makeWorker().processNextJob();
+        expect(await copies()).toEqual([raw]);
+        const saved = await quarantine();
+        expect(saved).toEqual([
+          expect.objectContaining({ digest: digest(raw) }),
+        ]);
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual(saved);
+      });
+
+      it('records empty deliveries and reconciles zero removals', async () => {
+        jest.spyOn(adapter, 'lrem').mockResolvedValueOnce(0);
+        await client.rpush(QUEUE_KEY, '');
+        await makeWorker().processNextJob();
+        expect(await copies()).toEqual(['']);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest('') }),
+        ]);
+      });
+
+      it('preserves evidence while paused and deletes only expired resolved and quarantine rows in bounded batches', async () => {
+        const id = await seed('uploaded', 0);
+        await pool.query(
+          "UPDATE videos SET status='failed',attempt=103,cycle_attempt=1 WHERE id=$1",
+          [id],
+        );
+        await pool.query(
+          `
+          INSERT INTO transcode_dead_letters
+            (video_id, attempt, cycle_attempt, origin, reason, created_at, resolved_at, replacement_attempt)
+          SELECT $1, n, 1, 'worker', 'unknown', now() - interval '60 days',
+            CASE WHEN n <= 101 THEN now() - interval '30 days 1 minute'
+                 WHEN n = 102 THEN now() - interval '30 days' + interval '1 minute' END,
+            CASE WHEN n < 103 THEN n + 1 END
+          FROM generate_series(1,103) n`,
+          [id],
+        );
+        await pool.query(`
+          INSERT INTO transcode_quarantine (digest, source, reason, created_at)
+          SELECT lpad(n::text,64,'0'), 'processing', 'malformed',
+            CASE WHEN n <= 101 THEN now() - interval '7 days 1 minute'
+                 ELSE now() - interval '7 days' + interval '1 minute' END
+          FROM generate_series(1,102) n`);
+        const service = makeWorker();
+        const processor = new TranscoderProcessor(service);
+        process.env.APP_ROLE = 'worker';
+        await processor.handleEvidenceRetention();
+        enablePurge();
+        delete process.env.TRANSCODE_RETRY_ENABLED;
+        await processor.handleEvidenceRetention();
+        process.env.TRANSCODE_RETRY_ENABLED = 'true';
+        process.env.APP_ROLE = 'api';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toHaveLength(103);
+        expect(await quarantine()).toHaveLength(102);
+        process.env.APP_ROLE = 'monolith';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toHaveLength(3);
+        expect(await quarantine()).toHaveLength(2);
+        process.env.APP_ROLE = 'worker';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toEqual([
+          expect.objectContaining({ attempt: 102, replacement_attempt: 103 }),
+          expect.objectContaining({ attempt: 103, resolved_at: null }),
+        ]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: '102'.padStart(64, '0') }),
+        ]);
+        expect((await read(id)).status).toBe('failed');
+        expect(await queued()).toEqual([]);
+      });
+
+      it('keeps purging off by default and prevents overlapping local scans', async () => {
+        const service = makeWorker();
+        const processor = new TranscoderProcessor(service);
+        process.env.APP_ROLE = 'worker';
+        const purge = jest.spyOn(service, 'purgeExpiredEvidence');
+        await processor.handleEvidenceRetention();
+        expect(purge).not.toHaveBeenCalled();
+        enablePurge();
+        let rejectScan!: (error: Error) => void;
+        purge.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectScan = reject;
+            }),
+        );
+        const first = processor.handleEvidenceRetention();
+        await processor.handleEvidenceRetention();
+        expect(purge).toHaveBeenCalledTimes(1);
+        rejectScan(new Error(marker));
+        await first;
+        await processor.handleEvidenceRetention();
+        expect(purge).toHaveBeenCalledTimes(2);
+      });
     });
 
     describe('Goal 1.2 C guarded scheduling', () => {

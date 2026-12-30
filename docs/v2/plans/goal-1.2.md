@@ -1,6 +1,6 @@
 # Goal 1.2 - Retry strategies and dead-letter queue
 
-Revision 1, 2026-12-29. **Plan approved. Phases A and B accepted. Phase C authorized through publication only.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
+Revision 1, 2026-12-29. **Plan approved. Phases A, B and C accepted. Phase D authorized through publication only.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
 
 ## Objective and boundaries
 
@@ -8,7 +8,7 @@ Recover transient transcode failures without immediate retry storms. Give each t
 
 ## Evidence and finding register
 
-The following are code observations and design gaps, not production incidents. Paths below start at services/src unless stated. Phase A addresses classification in R01 and redaction in R07. Phase B adds storage for R02, R04, R05 and R07. Phase C implements scheduling behind a disabled switch. Operator workflows remain proposed. A02 owns backend corrections, A04 owns verification, A05 reviews each integrated revision and A06 reconciles documentation. Keep IDs through acceptance.
+The following are code observations and design gaps, not production incidents. Paths below start at services/src unless stated. Phase A addresses classification in R01 and redaction in R07. Phase B adds storage for R02, R04, R05 and R07. Phase C implements scheduling behind a disabled switch. Phase D adds guarded quarantine, retention and read-only review. A02 owns backend corrections, A04 owns verification, A05 reviews each integrated revision and A06 reconciles documentation. Keep IDs through acceptance.
 
 | ID | Baseline evidence and consequence | Proposed correction and proof |
 | --- | --- | --- |
@@ -65,6 +65,8 @@ Depends on B. A02 owns T/retry-store.ts, T/job-lifecycle.ts, T/transcoder.servic
 
 Depends on C. A02 owns T/retry-store.ts, T/transcoder.service.ts, T/transcoder.processor.ts and modules/videos/video.service.ts. A06 adds /docs/v2/transcode-dlq-runbook.md and updates /docs/api-docs/README.md. A04 extends modules/videos/video.service.spec.ts and the integration file from B. Run U, I and G. Prove owner isolation, one concurrent replay winner, history retention, no automatic replay, malformed-message deduplication, failed quarantine persistence, retention cutoffs and no sensitive content. Risk is accidental purge. Disable purge first, retain all unresolved entries and reconcile by video and attempt before reverting. No bulk replay or public DLQ endpoints.
 
+**Phase D verification.** [ADR-020](../../decisions/ADR-020-dlq-operations.md) and the [runbook](../transcode-dlq-runbook.md) cover R04, R05 and R07. The Phase C owner transaction needed no changes. A01 assigned A02 the additional Redis LREM catch after A05 found 12D-Q3. [BUG-025](../../bug-fixes/BUG-025-dlq-operations.md) records UUID validation, static warnings, the driver regression and corrected cycle fixture (12D-Q1–Q3 and 12D-T1). [Progress](../PROGRESS.md#goal-12-phase-d) records independent verification. Leave both switches off pending Phase E and explicit activation approval.
+
 ### E - Verify the whole lifecycle and rollout
 
 Depends on D. A04 owns /services/test/job-lifecycle.e2e-spec.ts and /services/test/jest-e2e.json only if needed. A03 owns /.github/workflows/ci.yml for an isolated PostgreSQL and Redis job with explicit no-skip assertions. A06 finalizes the runbook. Run U, I and G, then verify the new CI job alongside all four existing jobs. Repeat each scheduler, retry, worker versus callback and recovery race 20 times. Interrupt before commit, after commit, after push and before acknowledgment. Check database state, queue identities, no extra attempts and one ledger record. Distinguish injected failures from actual process restarts. Verify recovery after dependency restoration, no owner displacement and no stranded due rows under a drained test backlog. Risk is skipped integration coverage. Block activation on missing evidence. Preserve fixtures and logs without credentials. Roll back only after pausing producers, draining consumers and reconciling outstanding deadlines. No release implied.
@@ -94,4 +96,4 @@ G uses existing CI test settings in process, isolated generated outputs and inst
 
 ## Approval record
 
-Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered integration and cleanup of A and B and execution of C through push and CI only. No Phase C merge, deployment or Phase D authorization. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.
+Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered integration and cleanup of A, B and C and execution of D through push and CI only. Phase D merge, deployment and Phase E require separate approval. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.

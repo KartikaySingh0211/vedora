@@ -6,7 +6,7 @@ import {
   transcode_quarantine as quarantine,
   videos,
 } from '../../database/schema';
-import { nextAttempt, terminalFields } from './job-lifecycle';
+import { nextAttempt, retryEnabled, terminalFields } from './job-lifecycle';
 import {
   decideRetry,
   failureSummary,
@@ -137,4 +137,40 @@ export async function recordQuarantine(
     .onConflictDoNothing()
     .returning({ digest: quarantine.digest });
   return Boolean(created);
+}
+
+export function retentionEnabled(): boolean {
+  return retryEnabled() && process.env.TRANSCODE_DLQ_PURGE_ENABLED === 'true';
+}
+
+// One statement, one cutoff clock and one bounded batch per table. Lock the
+// selected keys so concurrent workers skip them. Elapsed hours avoid DST shifts.
+export async function purgeExpiredEvidence(db: DrizzleDb) {
+  if (!retentionEnabled()) return { resolved: 0, quarantine: 0 };
+  const { rows } = await db.execute<{ resolved: number; quarantine: number }>(sql`
+    WITH expired_letters AS (
+      SELECT video_id, attempt FROM ${letters}
+      WHERE resolved_at IS NOT NULL
+        AND resolved_at < statement_timestamp() - interval '720 hours'
+      ORDER BY resolved_at, video_id, attempt
+      LIMIT 100 FOR UPDATE SKIP LOCKED
+    ), removed_letters AS (
+      DELETE FROM ${letters} AS d USING expired_letters AS e
+      WHERE d.video_id = e.video_id AND d.attempt = e.attempt
+        AND d.resolved_at IS NOT NULL
+      RETURNING 1
+    ), expired_quarantine AS (
+      SELECT digest, source, reason FROM ${quarantine}
+      WHERE created_at < statement_timestamp() - interval '168 hours'
+      ORDER BY created_at, digest, source, reason
+      LIMIT 100 FOR UPDATE SKIP LOCKED
+    ), removed_quarantine AS (
+      DELETE FROM ${quarantine} AS q USING expired_quarantine AS e
+      WHERE q.digest = e.digest AND q.source = e.source AND q.reason = e.reason
+      RETURNING 1
+    )
+    SELECT (SELECT count(*)::int FROM removed_letters) AS resolved,
+           (SELECT count(*)::int FROM removed_quarantine) AS quarantine
+  `);
+  return rows[0];
 }
