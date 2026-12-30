@@ -1,11 +1,18 @@
 import { createHash } from 'node:crypto';
-import { and, eq, isNull, sql } from 'drizzle-orm';
+import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import type { DrizzleDb } from '../../database/database.module';
 import {
   transcode_dead_letters as letters,
   transcode_quarantine as quarantine,
+  videos,
 } from '../../database/schema';
-import { nextAttempt } from './job-lifecycle';
+import { nextAttempt, terminalFields } from './job-lifecycle';
+import {
+  decideRetry,
+  failureSummary,
+  TranscodeFailure,
+  type FailureReason,
+} from './retry-policy';
 
 // Call only inside the transaction that owns the guarded lifecycle write.
 // There is no separate connection, queue acknowledgment or scheduler here.
@@ -14,6 +21,72 @@ type TerminalEvidence = Pick<
   typeof letters.$inferInsert,
   'video_id' | 'attempt' | 'cycle_attempt' | 'origin' | 'reason'
 >;
+
+// The lock serializes the decision with heartbeats, callbacks and recovery.
+// Recheck the full guard on UPDATE, including lease validity at write time.
+export async function commitFailure(
+  db: DrizzleDb,
+  guard: SQL | undefined,
+  origin: TerminalEvidence['origin'],
+  reason: FailureReason,
+): Promise<boolean> {
+  if (
+    !guard ||
+    reason === 'ownership_lost' ||
+    reason === 'database' ||
+    reason === 'publication'
+  )
+    return false;
+
+  return db.transaction(async (tx) => {
+    const [row] = await tx
+      .select({
+        storage_key: videos.storage_key,
+        video_id: videos.id,
+        attempt: videos.attempt,
+        cycle_attempt: videos.cycle_attempt,
+      })
+      .from(videos)
+      .where(guard)
+      .for('update');
+    if (!row) return false;
+
+    // A lease can expire before a worker discovers that there is no source
+    // mapping. Never leave an impossible-to-publish deadline in that case.
+    // Match parseDelivery's JS whitespace rules, without retaining the key
+    // in the execution position or dead-letter evidence.
+    const { storage_key, ...position } = row;
+    const cause =
+      !storage_key?.trim() && origin !== 'callback' ? 'source_missing' : reason;
+    const decision = decideRetry(cause, position, Math.random);
+    if (decision.action === 'preserve') return false;
+    const summary = failureSummary(new TranscodeFailure(cause));
+    const [changed] = await tx
+      .update(videos)
+      .set(
+        decision.action === 'retry'
+          ? {
+              status: 'uploaded',
+              enqueue_state: 'pending',
+              active_job_id: null,
+              heartbeat_lease: null,
+              enqueued_at: null,
+              attempt: decision.attempt,
+              cycle_attempt: decision.cycle_attempt,
+              retry_at: sql`clock_timestamp() + ${decision.delayMs} * interval '1 millisecond'`,
+              updated_at: sql`clock_timestamp()`,
+              last_error: summary,
+            }
+          : terminalFields('failed', summary),
+      )
+      .where(guard)
+      .returning({ id: videos.id });
+    if (!changed) return false;
+    if (decision.action === 'terminal')
+      await recordDeadLetter(tx, { ...position, origin, reason: cause });
+    return true;
+  });
+}
 
 export async function recordDeadLetter(
   tx: RetryTransaction,

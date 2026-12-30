@@ -5,6 +5,7 @@ import {
   BeforeApplicationShutdown,
 } from '@nestjs/common';
 import { Interval } from '@nestjs/schedule';
+import { retryEnabled } from './job-lifecycle';
 import { TranscoderService } from './transcoder.service';
 
 @Injectable()
@@ -12,6 +13,8 @@ export class TranscoderProcessor
   implements OnModuleInit, BeforeApplicationShutdown
 {
   private readonly logger = new Logger(TranscoderProcessor.name);
+
+  private scheduling = false;
 
   constructor(private readonly transcoderService: TranscoderService) {}
 
@@ -40,6 +43,26 @@ export class TranscoderProcessor
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       this.logger.warn(`Transcoder worker polling error: ${msg}`);
+    }
+  }
+
+  @Interval(4000)
+  async handleRetryScheduling(): Promise<void> {
+    const role = process.env.APP_ROLE || 'monolith';
+    if (
+      (role !== 'worker' && role !== 'monolith') ||
+      !retryEnabled() ||
+      this.scheduling
+    )
+      return;
+
+    this.scheduling = true;
+    try {
+      await this.transcoderService.dispatchDueRetries();
+    } catch {
+      this.logger.warn('Retry scan unavailable. Waiting for next poll.');
+    } finally {
+      this.scheduling = false;
     }
   }
 

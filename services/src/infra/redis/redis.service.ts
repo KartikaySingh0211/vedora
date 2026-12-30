@@ -33,6 +33,7 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown, IRedis
   private readonly logger = new Logger(RedisService.name);
   private client: Redis | null = null;
   private isConnected = false;
+  private shuttingDown = false;
 
   constructor(private readonly configService: ConfigService) {}
 
@@ -44,28 +45,32 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown, IRedis
     );
 
     try {
+      // This shared client also serves caches and locks. Preserve their
+      // current retry settings until the transcode rollout is enabled.
+      const reconnect = process.env.TRANSCODE_RETRY_ENABLED === 'true';
       this.client = new Redis({
         host,
         port,
         password: password || undefined,
         lazyConnect: true,
         enableOfflineQueue: false,
-        maxRetriesPerRequest: 1,
-        retryStrategy(times) {
-          if (times > 5) {
-            return null; // Stop retrying after 5 attempts if server is down
-          }
-          return Math.min(times * 500, 3000);
+        maxRetriesPerRequest: reconnect ? 0 : 1,
+        autoResendUnfulfilledCommands: !reconnect,
+        retryStrategy: (times) => {
+          if (this.shuttingDown) return null;
+          if (!reconnect) return times > 5 ? null : Math.min(times * 500, 3000);
+          // Reconnect the socket indefinitely, never replay ambiguous commands.
+          const cap = Math.min(30_000, 500 * 2 ** Math.min(times - 1, 6));
+          return Math.round((cap / 2) * (1 + Math.random()));
         },
       });
 
       this.client.on('connect', () => {
-        this.isConnected = true;
         this.logger.log('Connected to Redis server');
       });
 
       this.client.on('ready', () => {
-        this.isConnected = true;
+        this.isConnected = !this.shuttingDown;
       });
 
       this.client.on('close', () => {
@@ -336,12 +341,17 @@ export class RedisService implements OnModuleInit, OnApplicationShutdown, IRedis
   }
 
   async onApplicationShutdown(): Promise<void> {
-    if (this.client) {
-      try {
-        await this.client.quit();
-      } catch {
-        // ignore shutdown error
-      }
+    this.shuttingDown = true;
+    this.isConnected = false;
+    const client = this.client;
+    this.client = null;
+    if (!client) return;
+    try {
+      if (client.status === 'ready') await client.quit();
+    } catch {
+      // A disconnect racing QUIT is harmless during shutdown.
+    } finally {
+      client.disconnect(); // Also cancels an already scheduled reconnect.
     }
   }
 }

@@ -1,10 +1,20 @@
 # Vedora V2 progress
 
-Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phase A is accepted. Phase B is authorized through publication only. The other 14 goals are pending.
+Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phases A and B are accepted. Phase C is authorized through publication only. The other 14 goals are pending.
 
 ## Execution history
 
+### Goal 1.2 Phase C
+
+2026-12-30 - A01 created `phase/v2-1.2-c-retry-scheduling` in `vedora-worktrees/v2-1.2-c-retry-scheduling` from the verified [Goal 1.2 tip](https://github.com/KartikaySingh0211/vedora/commit/32d486950b2d62c8cf62f147a05aa6b8d2fc264a). The owner authorized the Phase C worktree, implementation, gates, commit, push and CI. Acceptance, merge, deployment and Phase D remain pending.
+
+A02 implemented [guarded scheduling](../decisions/ADR-019-retry-scheduling.md). A04 prepared four specs in the detached `c12-checks/tests` worktree. A01 integrated them before testing. A05 identified an owner retry defect and A04 reproduced a whitespace mismatch. After A02 corrected [12C-Q1 and 12C-Q2](../bug-fixes/BUG-024-retry-scheduling.md), A04 passed 126 focused and 43 integration tests without skips. A05 passed independent review. A06 synchronized documentation. See the [engineering log](../ENGINEERING_LOG.md#goal-12-phase-c). Scheduling remains disabled by default.
+
+Final local regression passed with 360 backend tests in 23 suites, 43 PostgreSQL integration cases including 24 Redis cases, and 11 SDK tests. No cases were skipped. The focused tests are included in the backend total. Backend, SDK, dashboard and landing builds passed, as did landing lint. Generated OpenAPI content was unchanged. GitHub Actions and acceptance are tracked separately.
+
 ### Goal 1.2 Phase B
+
+**Accepted and integrated.** The owner approved [PR #9](https://github.com/KartikaySingh0211/vedora/pull/9), the squash merge and subsequent cleanup. [Phase push](https://github.com/KartikaySingh0211/vedora/actions/runs/52735491864) at [0edec83](https://github.com/KartikaySingh0211/vedora/commit/0edec8310ee316f91be0dc0ad218f5987e343288), [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52736399965) and [post-merge push](https://github.com/KartikaySingh0211/vedora/actions/runs/52736718758) at [32d4869](https://github.com/KartikaySingh0211/vedora/commit/32d486950b2d62c8cf62f147a05aa6b8d2fc264a) each passed backend, SDK, dashboard and landing jobs. A01 verified equal trees, synchronized the goal and removed the Phase B worktree and local and remote phase branches. Existing backups and primary planning edits were preserved.
 
 2026-12-30 - A01 assembled the Phase B changes on `phase/v2-1.2-b-retry-storage` in `vedora-worktrees/v2-1.2-b-retry-storage` from `feat/v2-1.2-retry-dlq` at [c8a2e16](https://github.com/KartikaySingh0211/vedora/commit/c8a2e1606a30421c33c8e8be430f43b7cea57565). Owner approval covers implementation, checks, commit, push and CI. Merge and Phase C require separate approval.
 

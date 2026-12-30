@@ -166,6 +166,48 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
     jest.clearAllMocks();
   });
 
+  describe('Phase 1.2 C retry scheduling', () => {
+    it('stays off by default, for invalid settings and on API instances', async () => {
+      const scan = jest
+        .spyOn(transcoderService, 'dispatchDueRetries')
+        .mockResolvedValue([]);
+      process.env.APP_ROLE = 'worker';
+      delete process.env.TRANSCODE_RETRY_ENABLED;
+      await transcoderProcessor.handleRetryScheduling();
+      process.env.TRANSCODE_RETRY_ENABLED = '1';
+      await transcoderProcessor.handleRetryScheduling();
+      process.env.TRANSCODE_RETRY_ENABLED = 'true';
+      process.env.APP_ROLE = 'api';
+      await transcoderProcessor.handleRetryScheduling();
+      expect(scan).not.toHaveBeenCalled();
+    });
+
+    it.each(['worker', 'monolith'])(
+      'serializes %s scans and releases the guard after a failure',
+      async (role) => {
+        process.env.APP_ROLE = role;
+        process.env.TRANSCODE_RETRY_ENABLED = 'true';
+        let rejectScan!: (error: Error) => void;
+        const scan = jest
+          .spyOn(transcoderService, 'dispatchDueRetries')
+          .mockImplementationOnce(
+            () =>
+              new Promise((_, reject) => {
+                rejectScan = reject;
+              }),
+          )
+          .mockResolvedValue([]);
+        const first = transcoderProcessor.handleRetryScheduling();
+        await transcoderProcessor.handleRetryScheduling();
+        expect(scan).toHaveBeenCalledTimes(1);
+        rejectScan(new Error('database unavailable'));
+        await first;
+        await transcoderProcessor.handleRetryScheduling();
+        expect(scan).toHaveBeenCalledTimes(2);
+      },
+    );
+  });
+
   describe('1. APP_ROLE Role Isolation', () => {
     it('should skip queue polling and sweeper when APP_ROLE=api', async () => {
       process.env.APP_ROLE = 'api';

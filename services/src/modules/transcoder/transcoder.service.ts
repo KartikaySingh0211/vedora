@@ -1,4 +1,5 @@
-import { TranscodeFailure, failureSummary } from './retry-policy';
+import { TranscodeFailure, classifyFailure, failureSummary } from './retry-policy';
+import { commitFailure } from './retry-store';
 import {
   BadRequestException,
   ConflictException,
@@ -35,7 +36,9 @@ import { StorageService } from '../../infra/storage/storage.service';
 import {
   callbackGuard,
   claimGuard,
+  deadlineGuard,
   dispatchId,
+  retryEnabled,
   parseDelivery,
   replayGuard,
   leaseExpiry,
@@ -221,6 +224,7 @@ export class TranscoderService implements OnModuleInit {
 
   private async dispatch(
     jobData: TranscodeJobData,
+    scheduledOnly = false,
   ): Promise<'queued' | 'unavailable' | 'unclaimed'> {
     const targetAttempt = jobData.attempt ?? jobData.attempts ?? 1;
     const stableJobId = dispatchId(jobData.videoId, targetAttempt);
@@ -236,6 +240,7 @@ export class TranscoderService implements OnModuleInit {
         enqueue_state: 'enqueued',
         active_job_id: stableJobId,
         attempt: targetAttempt,
+        retry_at: null,
         // Legacy pending rows may still have zero for both counters.
         ...(targetAttempt === 1 ? { cycle_attempt: 1 } : {}),
         enqueued_at: sql`clock_timestamp()`,
@@ -249,6 +254,7 @@ export class TranscoderService implements OnModuleInit {
           eq(schema.videos.enqueue_state, 'pending'),
           isNull(schema.videos.active_job_id),
           isNull(schema.videos.heartbeat_lease),
+          deadlineGuard(scheduledOnly),
           eq(schema.videos.storage_key, jobData.storageKey),
           or(
             eq(schema.videos.attempt, targetAttempt),
@@ -1031,7 +1037,7 @@ export class TranscoderService implements OnModuleInit {
   }
 
   /**
-   * Safely marks a worker-transcoded video as failed with diagnostic reason and attempt number.
+   * True acknowledges a durable replacement or terminal outcome.
    * STRICT FENCING:
    * 1. Requires exact matching video ID.
    * 2. Requires exact matching attempt number.
@@ -1055,10 +1061,10 @@ export class TranscoderService implements OnModuleInit {
       );
       return false;
     }
-    return this.failJob(
-      workerGuard(videoId, attempt, ownerToken),
-      failureSummary(reason),
-    );
+    const guard = workerGuard(videoId, attempt, ownerToken);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'worker', classifyFailure(reason));
+    return this.failJob(guard, failureSummary(reason));
   }
 
   async markWebhookJobFailed(
@@ -1066,10 +1072,10 @@ export class TranscoderService implements OnModuleInit {
     reason: string,
     attempt: number,
   ): Promise<boolean> {
-    return this.failJob(
-      callbackGuard(videoId, attempt),
-      failureSummary(new TranscodeFailure('callback')),
-    );
+    const guard = callbackGuard(videoId, attempt);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'callback', 'callback');
+    return this.failJob(guard, failureSummary(new TranscodeFailure('callback')));
   }
 
   async markSweeperJobFailed(
@@ -1081,8 +1087,11 @@ export class TranscoderService implements OnModuleInit {
     if (recoveryAttempt({ attempt, cycle_attempt: observed.cycle_attempt })) {
       return false;
     }
+    const guard = recoveryGuard(videoId, attempt, observed);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'sweeper', 'lease_expired');
     return this.failJob(
-      recoveryGuard(videoId, attempt, observed),
+      guard,
       attempt === MAX_ATTEMPT
         ? 'Execution identity exhausted'
         : 'Transcoding job exceeded maximum 3 retry attempts',
@@ -1194,6 +1203,14 @@ export class TranscoderService implements OnModuleInit {
   }
 
   private async recoverExpired(row: RecoveryRow, legacy = false) {
+    if (retryEnabled()) {
+      return commitFailure(
+        this.db,
+        recoveryGuard(row.id, row.attempt, row),
+        'sweeper',
+        'lease_expired',
+      );
+    }
     const next = recoveryAttempt(row);
     if (!next) {
       return this.markSweeperJobFailed(
@@ -1294,6 +1311,40 @@ export class TranscoderService implements OnModuleInit {
     await acknowledge();
   }
 
+  // The due index supports deadline ordering and a stable per-query cutoff.
+  // No Redis call holds a database lock. Reservation rechecks eligibility.
+  async dispatchDueRetries(): Promise<string[]> {
+    if (this.isShuttingDown || !retryEnabled()) return [];
+    const v = schema.videos;
+    const due = await this.db
+      .select(recoveryColumns)
+      .from(v)
+      .where(
+        and(
+          eq(v.status, 'uploaded'),
+          eq(v.enqueue_state, 'pending'),
+          sql`trim(${v.storage_key}) <> ''`,
+          deadlineGuard(true),
+        ),
+      )
+      .orderBy(v.retry_at, v.id)
+      .limit(50);
+    const queued: string[] = [];
+    for (const row of due) {
+      if (this.isShuttingDown || !retryEnabled()) break;
+      try {
+        const outcome = await this.dispatch(
+          this.recoveryJob(row, row.attempt),
+          true,
+        );
+        if (outcome === 'queued') queued.push(row.id);
+      } catch {
+        this.logger.warn(`Retry dispatch unconfirmed for video ${row.id}.`);
+      }
+    }
+    return queued;
+  }
+
   async recoverStuckJobs(thresholdMs = 15 * 60 * 1000): Promise<string[]> {
     const recovered = new Set<string>();
     const v = schema.videos;
@@ -1316,6 +1367,7 @@ export class TranscoderService implements OnModuleInit {
       and(
         eq(v.status, 'uploaded'),
         eq(v.enqueue_state, 'pending'),
+        isNull(v.retry_at),
         sql`${v.updated_at} < clock_timestamp() - interval '10 seconds'`,
       ),
       (row) =>

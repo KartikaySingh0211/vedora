@@ -1,6 +1,6 @@
 # Goal 1.2 - Retry strategies and dead-letter queue
 
-Revision 1, 2026-12-29. **Plan approved. Phase A accepted. Phase B authorized through publication only.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
+Revision 1, 2026-12-29. **Plan approved. Phases A and B accepted. Phase C authorized through publication only.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
 
 ## Objective and boundaries
 
@@ -8,7 +8,7 @@ Recover transient transcode failures without immediate retry storms. Give each t
 
 ## Evidence and finding register
 
-The following are code observations and design gaps, not production incidents. Paths below start at services/src unless stated. Phase A addresses classification in R01 and redaction in R07. Phase B adds storage for R02, R04, R05 and R07. Scheduling and operator workflows remain proposed. A02 owns backend corrections, A04 owns verification, A05 reviews each integrated revision and A06 reconciles documentation. Keep IDs through acceptance.
+The following are code observations and design gaps, not production incidents. Paths below start at services/src unless stated. Phase A addresses classification in R01 and redaction in R07. Phase B adds storage for R02, R04, R05 and R07. Phase C implements scheduling behind a disabled switch. Operator workflows remain proposed. A02 owns backend corrections, A04 owns verification, A05 reviews each integrated revision and A06 reconciles documentation. Keep IDs through acceptance.
 
 | ID | Baseline evidence and consequence | Proposed correction and proof |
 | --- | --- | --- |
@@ -53,11 +53,13 @@ Depends on accepted Goal 1.1. A02 owns T/retry-policy.ts, T/transcoder.service.t
 
 Depends on A. A02 owns database/schema.ts, T/retry-store.ts and /services/drizzle/0008_transcode_retry.sql with /services/drizzle/meta/0008_snapshot.json and _journal.json. Verify the next migration slot first. Add deadline check, partial due index, terminal and quarantine uniqueness, deletion and retention indexes. A04 extends /services/test/job-lifecycle.e2e-spec.ts. Run U, I and G. Rehearse empty and populated migration, invalid state rejection, duplicate inserts, deletion, rollback on write failure and unchanged old rows. Risk is lock contention. Rehearse on disposable data and leave additive structures inactive on rollback. No production migration in this approval.
 
-**Phase B verification.** [ADR-018](../../decisions/ADR-018-retry-storage.md) covers the schema and deployment dependency. [BUG-023](../../bug-fixes/BUG-023-retry-storage.md) records 12B-Q1 and the six added database cases. [Progress](../PROGRESS.md#goal-12-phase-b) tracks independent verification. R02 and R04 still need guarded runtime integration. R05 and R07 still need malformed-entry handling and operational controls.
+**Phase B verification.** [ADR-018](../../decisions/ADR-018-retry-storage.md) covers the schema and deployment dependency. [BUG-023](../../bug-fixes/BUG-023-retry-storage.md) records 12B-Q1 and the six added database cases. [Progress](../PROGRESS.md#goal-12-phase-b) tracks independent verification. Phase C adds guarded runtime integration for R02 and R04. R05 and R07 still need malformed-entry handling and operational controls.
 
 ### C - Integrate guarded scheduling and terminal writes
 
 Depends on B. A02 owns T/retry-store.ts, T/job-lifecycle.ts, T/transcoder.service.ts, T/transcoder.processor.ts, modules/videos/video.service.ts and infra/redis/redis.service.ts. Route worker, sweeper and callback outcomes through one transaction boundary. Include resolution on manual retry before enabling writes. Ship disabled until D and E pass. A04 extends T/job-lifecycle.spec.ts, T/transcoder-decoupling.spec.ts, modules/videos/video.service.spec.ts and the integration file from B. Run U, I and G. Test just before, at and after deadlines, skewed clocks, two schedulers, stale callbacks, heartbeat races, manual bypass, Redis reconnects, zero push, restart and exhausted cycles. Require one winning reservation and no publication before due. Risk is mixed writers. Drain old API and workers first. Pause scheduling and reconcile every pending deadline before rollback. Old readers could dispatch early.
+
+**Phase C verification.** [ADR-019](../../decisions/ADR-019-retry-scheduling.md) covers R01–R04, R06 and the scheduling portion of R08. [BUG-024](../../bug-fixes/BUG-024-retry-scheduling.md) tracks 12C-Q1, an unpublishable replacement, and 12C-Q2, whitespace and owner replay validation. The corrected transaction preserves failed identity and open history on HTTP 400. See [verification and approval status](../PROGRESS.md#goal-12-phase-c). Leave scheduling disabled until D and E pass and rollout is authorized.
 
 ### D - Make dead letters operable
 
@@ -92,4 +94,4 @@ G uses existing CI test settings in process, isolated generated outputs and inst
 
 ## Approval record
 
-Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered Phase A integration and cleanup and Phase B through push and CI only. No Phase B merge, deployment or Phase C authorization. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.
+Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered integration and cleanup of A and B and execution of C through push and CI only. No Phase C merge, deployment or Phase D authorization. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.

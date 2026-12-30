@@ -403,8 +403,8 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Delivery model**. Workers atomically move a payload from `vedora:transcode:queue` to `vedora:transcode:processing` with RPOPLPUSH. PostgreSQL and Redis commit separately. Recovery targets at-least-once delivery and duplicates remain possible. See [ADR-013](decisions/ADR-013-transcode-dispatch.md) and [BUG-018](bug-fixes/BUG-018-transcode-dispatch.md).
 - **Manual dispatch**. The API loads the owned record and reserves uploaded/pending rows under owner, source and attempt guards. A positive integer RPUSH or a main-queue match on stored video UUID, job ID and attempt confirms delivery. A processing-only copy can be stranded. [HTTP 503](api-docs/README.md#manual-dispatch-outcomes) means the outcome is uncertain.
 - **Redis Queue Durability**: Redis instances are configured with `--maxmemory-policy noeviction` (preventing silent drop of transcode queue items under memory pressure) and `--appendonly yes` (AOF persistence alongside periodic RDB snapshots).
-- **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Pending work is scanned after ten seconds. After fifteen minutes by default, the stale reservation scan checks valid main-queue deliveries, including the exact attempt and stable ID. It pages through 50 rows at a time. A processing copy alone cannot suppress replay. See [ADR-016](decisions/ADR-016-dispatch-recovery.md) and [BUG-021](bug-fixes/BUG-021-dispatch-recovery.md).
-- **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. Recovery advances expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
+- **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Ordinary pending work without a deadline is scanned after ten seconds. After fifteen minutes by default, the stale reservation scan checks valid main-queue deliveries, including the exact attempt and stable ID. It pages through 50 rows at a time. A processing copy alone cannot suppress replay. See [ADR-016](decisions/ADR-016-dispatch-recovery.md) and [BUG-021](bug-fixes/BUG-021-dispatch-recovery.md).
+- **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. With scheduling disabled, recovery advances eligible expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
 - **Heartbeat and ownership**. A 30-second heartbeat extends the 60-second database lease and any acquired 600-second Redis lock. Database renewal continues during degraded acquisition. Uploads require Redis ownership. Renewal, shutdown release and terminal worker writes require the current token, attempt, both processing states and a live lease. [ADR-015](decisions/ADR-015-lease-ownership.md) and [BUG-020](bug-fixes/BUG-020-lease-ownership.md) cover expiry and cleanup.
 - **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies one execution per video. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
 - **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Signed callbacks may finish an ownerless, leaseless processing attempt or one with an expired lease. Recovery requires an actual expired lease. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
@@ -414,18 +414,22 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 
 ```mermaid
 flowchart TD
-    A[Storage or media error] --> B[Typed reason or unknown]
-    B --> C{Worker still authorized?}
-    C -->|Yes| D[Guarded failed write with safe summary]
-    C -->|No| E[Leave delivery for recovery]
-    F[Uncertain ready write] --> E
-    G[Eligible signed failure] --> H[Guarded failed write with external failure]
-    I[Policy tests] --> J[Preview delay, preserve or terminal]
+    A[Worker failure or expired lease] --> B{Guard wins?}
+    B -->|No| C[Preserve state for recovery]
+    B -->|Yes| D{Retryable with budget and source?}
+    D -->|Yes| E[Commit new attempt and deadline]
+    E --> F[Due scan or manual dispatch]
+    F --> G{Due reservation wins?}
+    G -->|Yes| H[Clear deadline and commit before Redis push]
+    G -->|No| I[No publication]
+    D -->|No| J[Commit failure and unique terminal record]
+    K[Eligible signed failure] --> J
+    J --> L[Owner retry reserves and resolves atomically]
 ```
 
-The preview has no queue or database side effects. The worker still follows existing terminal and recovery paths. See [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md).
+This diagram shows the enabled path. With the default setting, the worker retains existing failure and expiry behavior. Paused deadlines remain protected. Owner retry checks the source before resolving evidence in both modes. See [ADR-019](decisions/ADR-019-retry-scheduling.md) and [BUG-024](bug-fixes/BUG-024-retry-scheduling.md) for admission, reconnects and rollback. [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md) explain the original classification.
 
-**Phase B storage relationships**. Migration 0008 must precede application rollout. Arrows describe schema relationships and helper capabilities only. No live worker or callback invokes these helpers yet.
+**Phase B storage relationships**. Migration 0008 must precede application rollout. Phase C connects deadlines and terminal records. Quarantine remains a storage helper pending Phase D.
 
 ```mermaid
 flowchart LR
