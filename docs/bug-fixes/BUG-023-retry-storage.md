@@ -1,6 +1,6 @@
 # BUG-023 - Retry evidence and generated migration parameters
 
-2026-12-30 · A02 backend, A04 verification, A05 review, A06 documentation · PostgreSQL / transcoder · High · Storage verified locally, Phase B acceptance pending.
+2026-12-30 · A02 backend, A04 verification, A05 review, A06 documentation · PostgreSQL / transcoder · High · [Phase B integrated](../v2/PROGRESS.md#goal-12-phase-b). [BUG-024](BUG-024-retry-scheduling.md) covers runtime integration.
 
 ## Symptoms and evidence
 

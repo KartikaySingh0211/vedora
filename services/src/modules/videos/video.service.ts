@@ -25,6 +25,7 @@ import {
   getUserStorageCapBytes,
   GIB_BYTES,
 } from '../../config/plans.config';
+import { resolveDeadLetter } from '../transcoder/retry-store';
 import { dispatchId, nextAttempt } from '../transcoder/job-lifecycle';
 import { TranscoderService } from '../transcoder/transcoder.service';
 
@@ -443,32 +444,40 @@ export class VideoService {
       throw new BadRequestException('No further execution identity available');
     }
 
-    const [resetVideo] = await this.db
-      .update(videos)
-      .set({
-        status: 'uploaded',
-        enqueue_state: 'pending',
-        attempt,
-        cycle_attempt: 1,
-        heartbeat_lease: null,
-        enqueued_at: null,
-        active_job_id: null,
-        last_error: null,
-        updated_at: new Date(),
-      })
-      .where(
-        and(
-          eq(videos.id, videoId),
-          eq(videos.user_id, userId),
-          eq(videos.status, 'failed'),
-          eq(videos.attempt, videoRecord.attempt),
-        ),
-      )
-      .returning();
+    const resetVideo = await this.db.transaction(async (tx) => {
+      const [reserved] = await tx
+        .update(videos)
+        .set({
+          status: 'uploaded',
+          enqueue_state: 'pending',
+          attempt,
+          cycle_attempt: 1,
+          heartbeat_lease: null,
+          enqueued_at: null,
+          active_job_id: null,
+          last_error: null,
+          updated_at: sql`clock_timestamp()`,
+        })
+        .where(
+          and(
+            eq(videos.id, videoId),
+            eq(videos.user_id, userId),
+            eq(videos.status, 'failed'),
+            eq(videos.attempt, videoRecord.attempt),
+          ),
+        )
+        .returning();
 
-    if (!resetVideo) {
-      throw new BadRequestException('Failed attempt already retried or changed');
-    }
+      if (!reserved) {
+        throw new BadRequestException('Failed attempt already retried or changed');
+      }
+      if (!reserved.storage_key?.trim()) {
+        throw new BadRequestException('Video source is unavailable for retry');
+      }
+      // Resolve any existing evidence even while new scheduling is paused.
+      await resolveDeadLetter(tx, videoId, videoRecord.attempt);
+      return reserved;
+    });
 
     if (this.transcoderService) {
       await this.transcoderService.enqueueTranscodeJob({

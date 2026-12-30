@@ -1,6 +1,27 @@
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { TranscoderService } from './transcoder.service';
-import { dispatchId } from './job-lifecycle';
+import { deadlineGuard, dispatchId } from './job-lifecycle';
+
+describe('Goal 1.2 C reservation deadlines', () => {
+  const originalEnv = process.env;
+  afterEach(() => {
+    process.env = originalEnv;
+  });
+
+  it('protects outstanding deadlines while paused and excludes ordinary rows from scheduled scans', () => {
+    const dialect = new PgDialect();
+    const guard = (scheduled: boolean) =>
+      dialect.sqlToQuery(deadlineGuard(scheduled)!).sql;
+    process.env = { ...originalEnv, TRANSCODE_RETRY_ENABLED: 'false' };
+    expect(guard(false)).toMatch(/"retry_at" is null/i);
+    expect(guard(false)).not.toContain('statement_timestamp');
+    expect(guard(true)).toBe('false');
+    process.env.TRANSCODE_RETRY_ENABLED = 'true';
+    expect(guard(false)).toMatch(/"retry_at" is null or/i);
+    expect(guard(true)).toMatch(/"retry_at" <= statement_timestamp\(\)/i);
+    expect(guard(true)).not.toMatch(/is null/i);
+  });
+});
 
 describe('Goal 1.1 C worker ownership', () => {
   const job = {

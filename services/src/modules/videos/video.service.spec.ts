@@ -344,6 +344,18 @@ describe('VideoService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
+    it('does not publish if resolving the terminal attempt fails', async () => {
+      const failed = { ...sampleDbVideo, status: 'failed', attempt: 3 };
+      mockDb.limit.mockResolvedValueOnce([failed]);
+      mockTx.returning
+        .mockResolvedValueOnce([{ ...failed, status: 'uploaded', attempt: 4 }])
+        .mockRejectedValueOnce(new Error('resolution unavailable'));
+      await expect(service.retryTranscode(failed.id, failed.user_id)).rejects.toThrow(
+        'resolution unavailable',
+      );
+      expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
+    });
+
     it('should reset video status to uploaded and enqueue the next attempt with a fresh budget', async () => {
       const failedVideo = { ...sampleDbVideo, status: 'failed' as const, attempt: 3, cycle_attempt: 3 };
       const resetVideo = {
@@ -356,10 +368,16 @@ describe('VideoService', () => {
       };
 
       mockDb.limit.mockResolvedValueOnce([failedVideo]);
-      mockDb.returning.mockResolvedValueOnce([resetVideo]);
+      mockTx.returning.mockResolvedValueOnce([resetVideo]).mockResolvedValueOnce([]);
+      expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
 
       const result = await service.retryTranscode('vid-uuid-1', 'user_1');
       expect(result.id).toBe('vid-uuid-1');
+      expect(mockDb.transaction).toHaveBeenCalledTimes(1);
+      expect(mockTx.set).toHaveBeenLastCalledWith({
+        resolved_at: expect.anything(),
+        replacement_attempt: 4,
+      });
       expect(mockTranscoderService.enqueueTranscodeJob).toHaveBeenCalledWith(
         expect.objectContaining({
           videoId: 'vid-uuid-1',
