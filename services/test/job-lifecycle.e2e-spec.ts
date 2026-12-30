@@ -1,11 +1,17 @@
 import {
+  terminalFields,
   claimGuard,
   workerGuard,
   callbackGuard,
   dispatchId,
   leaseExpiry,
 } from '../src/modules/transcoder/job-lifecycle';
-import { createHmac, randomUUID } from 'node:crypto';
+import {
+  recordDeadLetter,
+  resolveDeadLetter,
+  recordQuarantine,
+} from '../src/modules/transcoder/retry-store';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -97,7 +103,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 7) {
+  async function migrateThrough(last = 8) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -141,6 +147,263 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       duration: 20,
       uploadId: 'multipart',
     });
+
+  describe('0008 retry storage', () => {
+    const letters = async () =>
+      (
+        await pool.query(
+          'SELECT * FROM transcode_dead_letters ORDER BY attempt',
+        )
+      ).rows;
+    const evidence = (id: string) => ({
+      video_id: id,
+      attempt: 4,
+      cycle_attempt: 1,
+      origin: 'worker' as const,
+      reason: 'invalid_media' as const,
+    });
+
+    it('upgrades populated 0007 without rewriting any video field or inventing evidence', async () => {
+      await migrateThrough(7);
+      for (const [status, attempt] of [
+        ['uploading', 0],
+        ['uploaded', 0],
+        ['processing', 5],
+        ['failed', 6],
+        ['ready', 1],
+      ] as const) {
+        const id = await seed('uploaded', 0);
+        await pool.query(
+          `UPDATE videos SET status=$2, attempt=$3, cycle_attempt=$4,
+           enqueue_state=CASE WHEN $2='processing' THEN 'processing' ELSE 'pending' END,
+           active_job_id=CASE WHEN $2='processing' THEN 'owner' END,
+           heartbeat_lease=CASE WHEN $2='processing' THEN now()+interval '1 minute' END,
+           last_error=CASE WHEN $2='failed' THEN 'prior failure' END WHERE id=$1`,
+          [id, status, attempt, attempt > 3 ? attempt - 3 : attempt],
+        );
+      }
+      const snapshot = async () =>
+        (
+          await pool.query(
+            'SELECT to_jsonb(v) AS data FROM videos v ORDER BY id',
+          )
+        ).rows.map((r) => r.data);
+      const before = await snapshot();
+      await migrateThrough();
+      await migrateThrough();
+      expect(await snapshot()).toEqual(
+        before.map((row) => ({ ...row, retry_at: null })),
+      );
+      expect(await letters()).toEqual([]);
+      expect(
+        (await pool.query('SELECT * FROM transcode_quarantine')).rows,
+      ).toEqual([]);
+      const db = drizzle(pool, { schema });
+      const failed = before.find((row) => row.status === 'failed');
+      await expect(
+        db.transaction((tx) =>
+          resolveDeadLetter(tx, failed.id, failed.attempt),
+        ),
+      ).resolves.toBe(false);
+    });
+
+    it('installs indexed deadlines and retention paths on an empty database', async () => {
+      await migrateThrough();
+      const indexes = (
+        await pool.query(
+          "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public'",
+        )
+      ).rows;
+      const byName = Object.fromEntries(
+        indexes.map((i) => [i.indexname, i.indexdef]),
+      );
+      expect(byName.videos_retry_due_idx).toContain(
+        '(retry_at, id) WHERE (retry_at IS NOT NULL)',
+      );
+      expect(byName.transcode_dead_letters_open_idx).toContain(
+        '(created_at, video_id, attempt) WHERE (resolved_at IS NULL)',
+      );
+      expect(byName.transcode_dead_letters_retention_idx).toContain(
+        '(resolved_at, video_id, attempt) WHERE (resolved_at IS NOT NULL)',
+      );
+      expect(byName.transcode_quarantine_retention_idx).toContain(
+        '(created_at, digest, source, reason)',
+      );
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        'UPDATE videos SET attempt=5, cycle_attempt=2, retry_at=now() WHERE id=$1',
+        [id],
+      );
+      const scheduled = await read(id);
+      expect(scheduled.retry_at).toBeInstanceOf(Date);
+      for (const assignment of [
+        "status='failed'",
+        "enqueue_state='enqueued'",
+        "active_job_id='other'",
+        'heartbeat_lease=now()',
+        'enqueued_at=now()',
+        'cycle_attempt=1',
+        "retry_at='infinity'",
+      ]) {
+        await expect(
+          pool.query('UPDATE videos SET ' + assignment + ' WHERE id=$1', [id]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'videos_retry_at_check',
+        });
+      }
+      expect(await read(id)).toEqual(scheduled);
+    });
+
+    it('allows one writer and one resolution per execution and cascades the history on deletion', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='failed', attempt=4, cycle_attempt=1 WHERE id=$1",
+        [id],
+      );
+      const write = () =>
+        db.transaction((tx) => recordDeadLetter(tx, evidence(id)));
+      const writers = await Promise.allSettled([write(), write()]);
+      expect(writers.filter((w) => w.status === 'fulfilled')).toHaveLength(1);
+      expect(writers).toContainEqual(
+        expect.objectContaining({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            cause: expect.objectContaining({ code: '23505' }),
+          }),
+        }),
+      );
+      expect(await letters()).toEqual([
+        {
+          ...evidence(id),
+          created_at: expect.any(Date),
+          resolved_at: null,
+          replacement_attempt: null,
+        },
+      ]);
+      const resolve = () =>
+        db.transaction((tx) => resolveDeadLetter(tx, id, 4));
+      expect((await Promise.all([resolve(), resolve()])).sort()).toEqual([
+        false,
+        true,
+      ]);
+      const [resolved] = await letters();
+      expect(resolved).toMatchObject({
+        resolved_at: expect.any(Date),
+        replacement_attempt: 5,
+      });
+      await db.transaction((tx) =>
+        recordDeadLetter(tx, { ...evidence(id), attempt: 5 }),
+      );
+      expect(await letters()).toEqual([
+        resolved,
+        expect.objectContaining({ attempt: 5, resolved_at: null }),
+      ]);
+      await pool.query('DELETE FROM videos WHERE id=$1', [id]);
+      expect(await letters()).toEqual([]);
+      await expect(write()).rejects.toMatchObject({ cause: { code: '23503' } });
+    });
+
+    it('rejects invalid evidence and prevents resolving an exhausted identity', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await db.transaction((tx) =>
+        recordDeadLetter(tx, { ...evidence(id), attempt: 2147483647 }),
+      );
+      await expect(
+        db.transaction((tx) => resolveDeadLetter(tx, id, 2147483647)),
+      ).resolves.toBe(false);
+      for (const assignment of [
+        "origin='bad'",
+        "reason='raw diagnostic'",
+        "reason='publication'",
+        'cycle_attempt=4',
+        'attempt=0',
+        'resolved_at=now()',
+        'replacement_attempt=4',
+        'resolved_at=now(), replacement_attempt=1',
+      ]) {
+        await expect(
+          pool.query('UPDATE transcode_dead_letters SET ' + assignment),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+      expect(await letters()).toEqual([
+        expect.objectContaining({
+          attempt: 2147483647,
+          resolved_at: null,
+          replacement_attempt: null,
+        }),
+      ]);
+    });
+
+    it('rolls back a guarded failure when its evidence insert fails', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='processing', enqueue_state='processing', attempt=4, cycle_attempt=1, active_job_id='owner', heartbeat_lease=now()+interval '1 minute' WHERE id=$1",
+        [id],
+      );
+      const before = await read(id);
+      await expect(
+        db.transaction(async (tx) => {
+          const changed = await tx
+            .update(schema.videos)
+            .set(terminalFields('failed', 'Invalid media'))
+            .where(workerGuard(id, 4, 'owner'))
+            .returning({ id: schema.videos.id });
+          expect(changed).toEqual([{ id }]);
+          await recordDeadLetter(tx, evidence(id));
+          await recordDeadLetter(tx, evidence(id));
+        }),
+      ).rejects.toMatchObject({ cause: { code: '23505' } });
+      expect(await read(id)).toEqual(before);
+      expect(await letters()).toEqual([]);
+    });
+
+    it('stores only a digest and fixed quarantine metadata, preserving the first retention clock', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const raw = 'malformed-' + randomUUID();
+      const record = (source: 'queue' | 'processing') =>
+        db.transaction((tx) => recordQuarantine(tx, source, raw));
+      expect(
+        (await Promise.all([record('queue'), record('queue')])).sort(),
+      ).toEqual([false, true]);
+      const entries = async () =>
+        (await pool.query('SELECT * FROM transcode_quarantine ORDER BY source'))
+          .rows;
+      const original = await entries();
+      expect(original).toEqual([
+        {
+          digest: createHash('sha256').update(raw).digest('hex'),
+          source: 'queue',
+          reason: 'malformed',
+          created_at: expect.any(Date),
+        },
+      ]);
+      await expect(record('queue')).resolves.toBe(false);
+      expect(await entries()).toEqual(original);
+      await expect(record('processing')).resolves.toBe(true);
+      expect(await entries()).toHaveLength(2);
+      for (const assignment of [
+        "digest='raw'",
+        "reason='raw'",
+        "source='raw'",
+      ]) {
+        await expect(
+          pool.query(
+            'UPDATE transcode_quarantine SET ' +
+              assignment +
+              " WHERE source='queue'",
+          ),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+    });
+  });
 
   it('backfills previous counts and dispatches legacy pending zero as attempt one', async () => {
     await migrateThrough(6);

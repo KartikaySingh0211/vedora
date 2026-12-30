@@ -124,6 +124,8 @@ Defined in [`services/src/modules/playlist/dto/`](services/src/modules/playlist/
 
 ## 5. Video Ingestion & Catalog Models
 
+[Retry storage](../decisions/ADR-018-retry-storage.md) is internal. Video responses expose no retry deadline, dead-letter history or quarantine digest.
+
 Defined in [`services/src/modules/videos/dto/`](services/src/modules/videos/dto/).
 
 ### `CreateVideoInitDto`
