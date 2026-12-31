@@ -1,6 +1,6 @@
 # ADR-020 - Dead-letter review, quarantine and retention
 
-2026-12-30 · [Goal 1.2 D](../v2/plans/goal-1.2.md) · Verified candidate, acceptance pending. Activation remains disabled. See [BUG-025](../bug-fixes/BUG-025-dlq-operations.md) and the [operator runbook](../v2/transcode-dlq-runbook.md).
+2026-12-30 · [Goal 1.2 D](../v2/plans/goal-1.2.md) · [Accepted and integrated](../v2/PROGRESS.md#goal-12-phase-d). Activation remains disabled. See [BUG-025](../bug-fixes/BUG-025-dlq-operations.md) and the [operator runbook](../v2/transcode-dlq-runbook.md).
 
 ## Context
 

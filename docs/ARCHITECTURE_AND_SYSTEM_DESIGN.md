@@ -429,6 +429,19 @@ flowchart TD
 
 This diagram shows the enabled path. With the default setting, the worker retains existing failure and expiry behavior. Paused deadlines remain protected. Owner retry checks the source before resolving evidence in both modes. See [ADR-019](decisions/ADR-019-retry-scheduling.md) and [BUG-024](bug-fixes/BUG-024-retry-scheduling.md) for admission, reconnects and rollback. [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md) explain the original classification.
 
+**Lifecycle verification**. [ADR-021](decisions/ADR-021-lifecycle-ci.md) isolates the test path from deployed queues. [BUG-026](bug-fixes/BUG-026-lifecycle-ci.md) ties R08 to the report assertions. A passing job supplies verification evidence. [Activation](v2/transcode-dlq-runbook.md#rollout-checks) requires separate approval.
+
+```mermaid
+flowchart LR
+    A[Phase push or pull request] --> B[Lifecycle job]
+    B --> C[Serial Jest suite]
+    P[Disposable PostgreSQL 16] --> C
+    R[Disposable Redis 7] --> C
+    C --> D{Complete report with zero skips?}
+    D -->|No| E[Block integration]
+    D -->|Yes| F[Check all five jobs for the candidate]
+```
+
 **Retry storage and operator controls**. Migration 0008 must precede application rollout. [ADR-020](decisions/ADR-020-dlq-operations.md) covers the enabled path below. Both switches default off. The [operator runbook](v2/transcode-dlq-runbook.md) covers review and rollback. [BUG-025](bug-fixes/BUG-025-dlq-operations.md) records the failed acknowledgment and redaction checks.
 
 ```mermaid

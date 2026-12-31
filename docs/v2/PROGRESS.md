@@ -1,10 +1,20 @@
 # Vedora V2 progress
 
-Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phases A, B and C are accepted. Phase D is authorized through publication only. The other 14 goals are pending.
+Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phases A through D are accepted. Phase E is authorized through publication only. The other 14 goals are pending.
 
 ## Execution history
 
+### Goal 1.2 Phase E
+
+2026-12-30 to 2026-12-31 - A01 created `phase/v2-1.2-e-lifecycle-verification` in `vedora-worktrees/v2-1.2-e-lifecycle-verification` from [aa1d7cf](https://github.com/KartikaySingh0211/vedora/commit/aa1d7cf4a762ba4651fe5024793c40708db7b2f5) on `feat/v2-1.2-retry-dlq`. The owner approved execution through commit, push and CI verification. Acceptance, merge, deployment and activation remain pending.
+
+A03 added [the lifecycle CI job](../decisions/ADR-021-lifecycle-ci.md). A04 wrote nine tests in the detached `e12-checks/tests` worktree. A01 integrated them and verified the coverage assertions against the actual report. A04 passed 128 focused and 60 integration cases with zero skips. A05 passed independent review. A06 updated the [rollout checks](transcode-dlq-runbook.md#rollout-checks). See [R08 evidence](../bug-fixes/BUG-026-lifecycle-ci.md) and the [engineering log](../ENGINEERING_LOG.md#goal-12-phase-e).
+
+Final regression passed with 362 backend tests in 23 suites, 60 PostgreSQL integration cases including 41 Redis cases, and 11 SDK tests. The 128 focused cases are included in the backend total. No cases were skipped. The workflow checker accepted the final integration report. Backend, SDK, dashboard and landing builds passed, as did landing lint. OpenAPI content matched the baseline.
+
 ### Goal 1.2 Phase D
+
+**Accepted and integrated.** With owner approval, A01 squash merged [PR #11](https://github.com/KartikaySingh0211/vedora/pull/11) after [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52793099674) on [e81f56a](https://github.com/KartikaySingh0211/vedora/commit/e81f56a4f29a98ad448d73c6a331218fc21d8789) and [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52793611786) passed. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52794048488) passed all four jobs on [aa1d7cf](https://github.com/KartikaySingh0211/vedora/commit/aa1d7cf4a762ba4651fe5024793c40708db7b2f5). A01 verified identical trees, retained both test drafts, synchronized the goal and removed the D worktrees and phase refs with approval.
 
 2026-12-30 - A01 created `phase/v2-1.2-d-dlq-operations` in `vedora-worktrees/v2-1.2-d-dlq-operations` from [3f913b9](https://github.com/KartikaySingh0211/vedora/commit/3f913b9b46cf5b9d0837f1db5b7892377c0358b9) on `feat/v2-1.2-retry-dlq`. Owner approval covers D through commit, push and CI only. Acceptance, merge, activation and Phase E are pending.
 

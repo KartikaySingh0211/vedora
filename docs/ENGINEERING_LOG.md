@@ -1750,6 +1750,14 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.2 Phase E
+
+2026-12-30 to 2026-12-31 - Following [Phase D integration](v2/PROGRESS.md#goal-12-phase-d), A03 added a fifth job in `.github/workflows/ci.yml` to close [R08](bug-fixes/BUG-026-lifecycle-ci.md). The prior unit job could pass without exercising live handoffs. [ADR-021](decisions/ADR-021-lifecycle-ci.md) explains service isolation and the explicit Jest report gate. A03 verified the original triggers and jobs were unchanged and rejected 11 negative report fixtures. A01 validated the checker on the real local report.
+
+A04 extended `services/test/job-lifecycle.e2e-spec.ts` with 80 race rounds, four injected interruptions and a 105-row recovery scenario. A04 verified 128 focused and 60 integration cases including 41 Redis and nine Phase E cases without skips. A05 passed independent review. The interruptions did not restart application processes. A01 also rechecked all five [operator queries](v2/transcode-dlq-runbook.md) with 105 tied timestamps on disposable PostgreSQL. A06 documented [rollout and rollback](v2/transcode-dlq-runbook.md#rollout-checks). The ten A-T1 test-inclusive type diagnostics matched baseline. No runtime, schema, HTTP, OpenAPI or deployment changes.
+
+Final regression passed with 362 backend tests in 23 suites, 60 PostgreSQL integration cases including 41 Redis cases, and 11 SDK tests. The 128 focused cases are included in the backend total. No cases were skipped. The workflow checker accepted the final integration report. Backend, SDK, dashboard and landing builds passed, as did landing lint. OpenAPI content matched the baseline.
+
 ## Goal 1.2 Phase D
 
 2026-12-30 - Following [Phase C integration](v2/PROGRESS.md#goal-12-phase-c), A02 connected both malformed delivery paths to the quarantine helper and added a separately gated cleanup interval. [ADR-020](decisions/ADR-020-dlq-operations.md) explains how digest-only evidence avoids an unsafe second replay path. The existing owner transaction already met R04. [BUG-025](bug-fixes/BUG-025-dlq-operations.md) maps R04, R05, R07 and 12D-Q1 through Q3 to the affected files. A05 traced a marker leak to Redis LREM. A01 extended A02 ownership to that catch and A04 reproduced the error at the driver boundary. A04 corrected the invalid cycle fixture (12D-T1) without changing schema rules.
