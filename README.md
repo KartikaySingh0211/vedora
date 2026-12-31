@@ -313,6 +313,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
 | **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. |
 | **[ADR-020](docs/decisions/ADR-020-dlq-operations.md)** | [Dead-letter review](docs/v2/transcode-dlq-runbook.md) | Leave `TRANSCODE_DLQ_PURGE_ENABLED` unset pending rollout approval. Only owners can request individual retries. |
+| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 60 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
 | **[ADR-019](docs/decisions/ADR-019-retry-scheduling.md)** | Guarded retries | Leave `TRANSCODE_RETRY_ENABLED` unset pending rollout approval. [Owner retry](docs/api-docs/README.md) requires a usable source mapping. |
 
 ---

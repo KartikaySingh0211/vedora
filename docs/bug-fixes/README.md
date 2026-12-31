@@ -32,7 +32,8 @@ This directory serves as the centralized, immutable engineering ledger for all b
 | [BUG-022](./BUG-022-transcode-failure-policy.md) | 2026-12-29 | Backend / Transcoder and storage | High | Failure classification, sensitive diagnostics and failed local writes | Phase A accepted |
 | [BUG-023](./BUG-023-retry-storage.md) | 2026-12-30 | Backend / PostgreSQL | High | Missing retry storage and generated reason check parameters | Phase B integrated |
 | [BUG-024](./BUG-024-retry-scheduling.md) | 2026-12-30 | Backend / Transcoder, videos and Redis | High | Guarded retry deadlines, source validation and terminal evidence | Phase C integrated |
-| [BUG-025](./BUG-025-dlq-operations.md) | 2026-12-30 | Backend / Transcoder and Redis | High | Malformed processing copies, removal error disclosure and retention | Verified locally, acceptance pending |
+| [BUG-025](./BUG-025-dlq-operations.md) | 2026-12-30 | Backend / Transcoder and Redis | High | Malformed processing copies, removal error disclosure and retention | Resolved |
+| [BUG-026](./BUG-026-lifecycle-ci.md) | 2026-12-31 | CI / Transcoder | High | Lifecycle coverage could be absent from a passing build | Verified locally, acceptance pending |
 
 ---
 

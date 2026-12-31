@@ -1,6 +1,6 @@
 # BUG-025 - Malformed deliveries, safe review and history retention
 
-2026-12-30 · Backend / transcoder and Redis · High · Resolved in the Phase D candidate, acceptance pending.
+2026-12-30 · Backend / transcoder and Redis · High · Resolved and [integrated in Phase D](../v2/PROGRESS.md#goal-12-phase-d).
 
 ## 1. Symptoms and sanitized evidence
 

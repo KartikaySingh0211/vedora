@@ -62,6 +62,19 @@ LIMIT 50;
 2. Only the current authenticated owner can request [a single retry](../api-docs/README.md) through `POST /api/v1/videos/:id/retry`. Refresh status first. A successful reservation starts a fresh cycle using current metadata and resolves the matching open attempt in the same transaction. HTTP 200 can precede confirmed queue delivery. Do not resubmit on a delayed push.
 3. On 400 refresh state and check for a competing retry, missing source or exhausted identity. A 404 conceals foreign or missing videos. Stop and verify access through normal channels. Never bypass ownership checks. For an uncertain response, inspect current state before requesting further action.
 
+## Rollout checks
+
+These checks guide an explicitly approved rollout. Phase E alone grants no deployment, activation or purge authority.
+
+1. Match the candidate SHA and branch to the intended deployment. Verify all five jobs, including **Transcode Lifecycle (PostgreSQL & Redis)**. Require [the full report](../decisions/ADR-021-lifecycle-ci.md) with 60 passing cases, including 41 Redis and nine Phase E cases. Stop on missing or skipped evidence. [BUG-026](../bug-fixes/BUG-026-lifecycle-ci.md) describes what was injected and what remains unproven.
+2. Verify migration 0008 and check that every API, worker and monolith understands deadlines. Drain older writers before enabling retry handling anywhere. Record baseline open counts, oldest age and reasons with the queries above. Keep retention disabled.
+3. After activation approval, use a consistent retry setting across writers. Check that due work progresses, live leases stay with their owners and repeated deliveries do not advance attempts. Compare counts and oldest ages with the baseline. Investigate persistent growth, stranded deadlines or missing evidence before proceeding.
+4. Enable purge only with separate approval after checking retention cutoffs and outstanding investigations. Validate that open records remain. A disabled purge can leave records beyond their cutoff.
+
+### Stop conditions
+
+On unexpected publication, owner displacement or unexplained history loss, pause producers, disable purge and drain consumers. Preserve queue copies. Reconcile each outstanding deadline, attempt, lease and open record before reverting any writer. An older writer can dispatch early. Keep deadline-aware binaries in place until outstanding work is accounted for. Escalate unresolved handoffs instead of manually requeuing or deleting records. Repeat candidate verification before resuming.
+
 ## Retention and rollback
 
 With retry handling enabled, both the poller and sweeper persist evidence before removing malformed processing entries. A failed write leaves the copy for reconciliation. After an unconfirmed removal, restore Redis availability and let recovery deduplicate the next observation. With retry handling disabled the prior discard behavior remains.

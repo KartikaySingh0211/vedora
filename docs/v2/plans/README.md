@@ -16,4 +16,4 @@ After auditing a goal, create goal-X.Y.md here and link it below. Follow the roo
 ## Plan index
 
 - [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 complete, integrated at 1b569bf
-- [1.2 · Retry strategies and dead-letter queue](goal-1.2.md) — v1 approved, Phases A, B and C accepted, [Phase D in progress](../PROGRESS.md#goal-12-phase-d)
+- [1.2 · Retry strategies and dead-letter queue](goal-1.2.md) — v1 approved, Phases A through D accepted, [Phase E in progress](../PROGRESS.md#goal-12-phase-e)
