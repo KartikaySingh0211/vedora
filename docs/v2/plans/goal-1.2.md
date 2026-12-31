@@ -1,6 +1,6 @@
 # Goal 1.2 - Retry strategies and dead-letter queue
 
-Revision 1, 2026-12-29. **Plan approved. Phases A through D accepted. Phase E authorized through publication only.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
+Revision 1, 2026-12-29. **Plan approved. All five phases integrated. Goal complete.** Baseline [develop/v2 at 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea).
 
 ## Objective and boundaries
 
@@ -98,4 +98,4 @@ G uses existing CI test settings in process, isolated generated outputs and inst
 
 ## Approval record
 
-Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered integration and cleanup of A through D and execution of E through push and CI only. Phase E acceptance, merge, deployment and activation require separate approval. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.
+Owner authorized audit and planning only on 2026-12-29. The owner subsequently approved the PostgreSQL design, three executions per cycle, the two delay windows, conservative callback handling, owner-only replay and retention periods above. The owner authorized the goal and phase branches, isolated worktree, implementation, testing, commit, push and CI verification for A only. [Phase A evidence](../PROGRESS.md#goal-12-phase-a) is separate from completion acceptance. Subsequent owner approvals covered integration and cleanup of A through D and execution of E through push and CI only. The owner then approved integration and cleanup of E and the goal. See [completion evidence](../PROGRESS.md#goal-12-completion). Deployment and activation require separate approval. Record each subsequent approval, revision, results, blockers, commit, exact-SHA CI links and cleanup in [progress](../PROGRESS.md). Squash accepted phases into the goal and use a regular merge into develop/v2 only after explicit approval. Update the [roadmap](../ROADMAP.md) at goal completion.

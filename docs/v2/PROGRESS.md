@@ -1,8 +1,14 @@
 # Vedora V2 progress
 
-Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phases A through D are accepted. Phase E is authorized through publication only. The other 14 goals are pending.
+Goals 1.1 and [1.2](plans/goal-1.2.md) are complete. The other 14 goals are pending.
 
 ## Execution history
+
+### Goal 1.2 completion
+
+2026-12-31 — The owner approved Phase E integration and cleanup. [Phase E f817a8a](https://github.com/KartikaySingh0211/vedora/commit/f817a8a845784f1d55a8a61753b03a3dd28f43fc) passed [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52922994305) and [PR #12 checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52923469812). The squash [02b4a3d](https://github.com/KartikaySingh0211/vedora/commit/02b4a3dcde868097951bba814623d803a0e8078e) passed [goal CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52923776118). The phase worktrees and branches were removed after verifying identical trees and backing up the test draft.
+
+[PR #13](https://github.com/KartikaySingh0211/vedora/pull/13) integrated all five phases into develop/v2 after ten successful checks across the goal push and [PR run](https://github.com/KartikaySingh0211/vedora/actions/runs/52925223631). The [merge commit](https://github.com/KartikaySingh0211/vedora/commit/0e8a28ac2494c14b0f6a3d7294aa82b525ee4975) preserves both parents, [1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea) and [02b4a3d](https://github.com/KartikaySingh0211/vedora/commit/02b4a3dcde868097951bba814623d803a0e8078e). Its tree matches the goal tip. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52925546378) passed all five jobs, including PostgreSQL and Redis lifecycle verification. A01 preserved six planning drafts in a verified backup and Git stash, fast-forwarded the local integration branch and removed both merged goal refs. Both feature switches remain off by default. No deployment or activation was approved. Goal 1.3 remains pending.
 
 ### Goal 1.2 Phase E
 

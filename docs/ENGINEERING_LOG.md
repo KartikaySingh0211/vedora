@@ -1750,6 +1750,10 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.2 completion
+
+2026-12-31 — [Integration and cleanup evidence](v2/PROGRESS.md#goal-12-completion) records PRs #12 and #13, five successful post-merge jobs and preservation of all phase milestones. Activation remains gated by the [operator runbook](v2/transcode-dlq-runbook.md).
+
 ## Goal 1.2 Phase E
 
 2026-12-30 to 2026-12-31 - Following [Phase D integration](v2/PROGRESS.md#goal-12-phase-d), A03 added a fifth job in `.github/workflows/ci.yml` to close [R08](bug-fixes/BUG-026-lifecycle-ci.md). The prior unit job could pass without exercising live handoffs. [ADR-021](decisions/ADR-021-lifecycle-ci.md) explains service isolation and the explicit Jest report gate. A03 verified the original triggers and jobs were unchanged and rejected 11 negative report fixtures. A01 validated the checker on the real local report.

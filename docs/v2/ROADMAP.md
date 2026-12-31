@@ -5,7 +5,7 @@ At every owner-approved goal completion, update this roadmap, the [progress reco
 ### Improvement 1 — Fault-tolerant architecture
 
 - **1.1** — Reliable job lifecycle and state management. **COMPLETE** · [Plan and findings](plans/goal-1.1.md#finding-register) · [Integration evidence](PROGRESS.md#goal-11-completion)
-- **1.2** — Retry strategies and dead-letter queue. **IN PROGRESS** · [Approved plan](plans/goal-1.2.md) · [Phase A accepted](PROGRESS.md#goal-12-phase-a) · [Phase B accepted](PROGRESS.md#goal-12-phase-b) · [Phase C accepted](PROGRESS.md#goal-12-phase-c) · [Phase D accepted](PROGRESS.md#goal-12-phase-d) · [Phase E in progress](PROGRESS.md#goal-12-phase-e)
+- **1.2** — Retry strategies and dead-letter queue. **COMPLETE** · [Plan and findings](plans/goal-1.2.md#evidence-and-finding-register) · [Integration evidence](PROGRESS.md#goal-12-completion)
 - **1.3** — Crash recovery, idempotency, and data consistency. **PENDING**
 - **1.4** — Resource management and graceful shutdown. **PENDING**
 
