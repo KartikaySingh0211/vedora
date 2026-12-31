@@ -28,7 +28,12 @@ This directory serves as the centralized, immutable engineering ledger for all b
 | [BUG-018](./BUG-018-transcode-dispatch.md) | 2026-12-28 | Backend / Transcoder | Critical | Unconfirmed publication, unsafe manual reservation and interrupted handoffs | Phase A accepted |
 | [BUG-019](./BUG-019-job-cycle.md) | 2026-12-28 | Backend / Videos and transcoder | Critical | Execution identity reuse and concurrent completion side effects | Phase B integrated |
 | [BUG-020](./BUG-020-lease-ownership.md) | 2026-12-29 | Backend / Transcoder | High | Stale worker and recovery writes, leaked ownership | Phase C integrated |
-| [BUG-021](./BUG-021-dispatch-recovery.md) | 2026-12-29 | Backend / Transcoder | High | Interrupted dispatches, stale snapshots and delivery metadata | Phase D verification passed, acceptance pending |
+| [BUG-021](./BUG-021-dispatch-recovery.md) | 2026-12-29 | Backend / Transcoder | High | Interrupted dispatches, stale snapshots and delivery metadata | Integrated in Goal 1.1 |
+| [BUG-022](./BUG-022-transcode-failure-policy.md) | 2026-12-29 | Backend / Transcoder and storage | High | Failure classification, sensitive diagnostics and failed local writes | Phase A accepted |
+| [BUG-023](./BUG-023-retry-storage.md) | 2026-12-30 | Backend / PostgreSQL | High | Missing retry storage and generated reason check parameters | Phase B integrated |
+| [BUG-024](./BUG-024-retry-scheduling.md) | 2026-12-30 | Backend / Transcoder, videos and Redis | High | Guarded retry deadlines, source validation and terminal evidence | Phase C integrated |
+| [BUG-025](./BUG-025-dlq-operations.md) | 2026-12-30 | Backend / Transcoder and Redis | High | Malformed processing copies, removal error disclosure and retention | Resolved |
+| [BUG-026](./BUG-026-lifecycle-ci.md) | 2026-12-31 | CI / Transcoder | High | Lifecycle coverage could be absent from a passing build | Verified locally, acceptance pending |
 
 ---
 

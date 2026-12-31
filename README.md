@@ -310,6 +310,11 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-014](docs/decisions/ADR-014-job-cycle.md)** | Transcode identity and upload serialization | Manual retries advance execution identity. Before activation, [preflight migration 0007](docs/decisions/ADR-014-job-cycle.md#rollout) and verify callback producers echo attempts above three. |
 | **[ADR-015](docs/decisions/ADR-015-lease-ownership.md)** | Worker ownership and signed results | Verify exact job IDs and account for lease expiry. See [BUG-020](docs/bug-fixes/BUG-020-lease-ownership.md). |
 | **[ADR-016](docs/decisions/ADR-016-dispatch-recovery.md)** | Interrupted dispatch recovery | Match exact deliveries, replay guarded reservations and use stored media fields. |
+| **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
+| **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. |
+| **[ADR-020](docs/decisions/ADR-020-dlq-operations.md)** | [Dead-letter review](docs/v2/transcode-dlq-runbook.md) | Leave `TRANSCODE_DLQ_PURGE_ENABLED` unset pending rollout approval. Only owners can request individual retries. |
+| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 60 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
+| **[ADR-019](docs/decisions/ADR-019-retry-scheduling.md)** | Guarded retries | Leave `TRANSCODE_RETRY_ENABLED` unset pending rollout approval. [Owner retry](docs/api-docs/README.md) requires a usable source mapping. |
 
 ---
 

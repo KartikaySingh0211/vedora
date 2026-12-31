@@ -6,6 +6,21 @@ import { videos } from '../../database/schema';
 export const MAX_ATTEMPT = 2_147_483_647;
 export const CYCLE_LIMIT = 3;
 
+export function retryEnabled(): boolean {
+  return process.env.TRANSCODE_RETRY_ENABLED === 'true';
+}
+
+// A paused scheduler must leave persisted deadlines intact. A scheduled scan
+// cannot reclaim an ordinary pending row after a failed publication either.
+export function deadlineGuard(scheduledOnly: boolean) {
+  const due = retryEnabled()
+    ? lte(videos.retry_at, sql`statement_timestamp()`)
+    : undefined;
+  return scheduledOnly
+    ? (due ?? sql`false`)
+    : or(isNull(videos.retry_at), due);
+}
+
 export function nextAttempt(attempt: number): number | null {
   return Number.isInteger(attempt) && attempt > 0 && attempt < MAX_ATTEMPT
     ? attempt + 1

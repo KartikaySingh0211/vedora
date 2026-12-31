@@ -13,6 +13,68 @@ import {
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 
+export type StorageFailureReason =
+  | 'timeout'
+  | 'reset'
+  | 'throttled'
+  | 'provider_unavailable'
+  | 'source_missing'
+  | 'configuration'
+  | 'unknown';
+
+// Convert SDK evidence here. Do not carry raw commands, object paths or
+// provider messages across the storage boundary.
+export class StorageTransferError extends Error {
+  constructor(readonly reason: StorageFailureReason) {
+    super('Storage transfer failed');
+  }
+
+  static fromProvider(error: unknown, operation: 'download' | 'upload') {
+    const failure = error as {
+      code?: unknown;
+      name?: unknown;
+      $metadata?: { httpStatusCode?: unknown };
+    } | null;
+    const status = failure?.$metadata?.httpStatusCode;
+    const code = failure?.code ?? failure?.name;
+    if (code === 'NoSuchKey' && operation === 'download')
+      return new StorageTransferError('source_missing');
+    if (
+      code === 'AccessDenied' ||
+      code === 'NoSuchBucket' ||
+      code === 'CredentialsProviderError' ||
+      status === 401 ||
+      status === 403
+    )
+      return new StorageTransferError('configuration');
+    if (
+      code === 'ETIMEDOUT' ||
+      code === 'TimeoutError' ||
+      code === 'RequestTimeout' ||
+      status === 408 ||
+      status === 504
+    )
+      return new StorageTransferError('timeout');
+    if (code === 'ECONNRESET') return new StorageTransferError('reset');
+    if (
+      code === 'SlowDown' ||
+      code === 'Throttling' ||
+      code === 'ThrottlingException' ||
+      status === 429
+    )
+      return new StorageTransferError('throttled');
+    if (
+      code === 'ServiceUnavailable' ||
+      code === 'InternalError' ||
+      status === 500 ||
+      status === 502 ||
+      status === 503
+    )
+      return new StorageTransferError('provider_unavailable');
+    return new StorageTransferError('unknown');
+  }
+}
+
 export interface StoragePart {
   partNumber: number;
   url: string;
@@ -331,10 +393,9 @@ export class StorageService {
       }
       const localFilePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
       fs.writeFileSync(localFilePath, buffer);
-    } catch (saveErr: unknown) {
-      this.logger.warn(
-        `Failed saving direct buffer locally for ${key}: ${(saveErr as Error).message}`,
-      );
+    } catch {
+      this.logger.warn('Failed saving direct buffer locally');
+      if (!this.isR2Enabled()) throw new StorageTransferError('unknown');
     }
 
     // 2. Upload to Cloudflare R2 if enabled
@@ -347,14 +408,11 @@ export class StorageService {
           ContentType: contentType,
         });
         await this.s3Client!.send(putCmd);
-        this.logger.log(`Uploaded direct buffer to Cloudflare R2: ${key}`);
+        this.logger.log('Uploaded direct buffer to Cloudflare R2');
         return { success: true, key };
       } catch (r2Err: unknown) {
-        const msg = r2Err instanceof Error ? r2Err.message : String(r2Err);
-        this.logger.error(
-          `Cloudflare R2 direct buffer upload failed for ${key}: ${msg}`,
-        );
-        throw new Error(`Cloudflare R2 direct buffer upload failed: ${msg}`);
+        this.logger.error('Cloudflare R2 direct buffer upload failed');
+        throw StorageTransferError.fromProvider(r2Err, 'upload');
       }
     }
 
@@ -367,6 +425,7 @@ export class StorageService {
   async downloadObjectToFile(
     key: string,
     targetPath: string,
+    throwOnFailure = false,
   ): Promise<boolean> {
     try {
       const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
@@ -398,18 +457,20 @@ export class StorageService {
             fs.writeFileSync(targetPath, Buffer.from(bytes));
             return true;
           }
-        } catch (r2Err: unknown) {
-          this.logger.warn(
-            `Cloudflare R2 download failed for ${key}: ${(r2Err as Error).message}`,
-          );
+          throw new StorageTransferError('unknown');
+        } catch (err: unknown) {
+          if (err instanceof StorageTransferError) throw err;
+          throw StorageTransferError.fromProvider(err, 'download');
         }
       }
+      throw new StorageTransferError('source_missing');
     } catch (err: unknown) {
-      this.logger.warn(
-        `Failed downloading storage object ${key} to ${targetPath}: ${(err as Error).message}`,
-      );
+      this.logger.warn('Storage download failed');
+      if (!throwOnFailure) return false;
+      throw err instanceof StorageTransferError
+        ? err
+        : new StorageTransferError('unknown');
     }
-    return false;
   }
 
   /**

@@ -1,3 +1,9 @@
+import { TranscodeFailure, classifyFailure, failureSummary } from './retry-policy';
+import {
+  commitFailure,
+  purgeExpiredEvidence,
+  recordQuarantine,
+} from './retry-store';
 import {
   BadRequestException,
   ConflictException,
@@ -34,7 +40,9 @@ import { StorageService } from '../../infra/storage/storage.service';
 import {
   callbackGuard,
   claimGuard,
+  deadlineGuard,
   dispatchId,
+  retryEnabled,
   parseDelivery,
   replayGuard,
   leaseExpiry,
@@ -71,6 +79,10 @@ export const RENDITION_LADDER: Record<string, RenditionConfig> =
 export const QUEUE_KEY = 'vedora:transcode:queue';
 export const PROCESSING_QUEUE_KEY = 'vedora:transcode:processing';
 
+// A dispatched video ID comes from a PostgreSQL UUID. Reject arbitrary
+// strings before they can reach lock names, filesystem paths or log messages.
+const videoUuid = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
 // Version the observation, including sub-millisecond timestamp changes that
 // would be lost if a JS Date were bound back into a predicate.
 const recoveryColumns = {
@@ -100,9 +112,7 @@ export class TranscoderService implements OnModuleInit {
     try {
       await this.recoverStuckJobs();
     } catch (err: unknown) {
-      this.logger.warn(
-        `Could not run startup recovery of stuck jobs: ${(err as Error).message}`,
-      );
+      this.logger.warn(`Could not run startup recovery of stuck jobs`);
     }
   }
 
@@ -146,7 +156,10 @@ export class TranscoderService implements OnModuleInit {
   private async pushJob(payload: string): Promise<void> {
     const length = await this.redisService.rpush(QUEUE_KEY, payload);
     if (!Number.isInteger(length) || length <= 0) {
-      throw new Error('Redis did not confirm transcode delivery');
+      throw new TranscodeFailure(
+        'publication',
+        'Redis did not confirm transcode delivery',
+      );
     }
   }
 
@@ -219,6 +232,7 @@ export class TranscoderService implements OnModuleInit {
 
   private async dispatch(
     jobData: TranscodeJobData,
+    scheduledOnly = false,
   ): Promise<'queued' | 'unavailable' | 'unclaimed'> {
     const targetAttempt = jobData.attempt ?? jobData.attempts ?? 1;
     const stableJobId = dispatchId(jobData.videoId, targetAttempt);
@@ -234,6 +248,7 @@ export class TranscoderService implements OnModuleInit {
         enqueue_state: 'enqueued',
         active_job_id: stableJobId,
         attempt: targetAttempt,
+        retry_at: null,
         // Legacy pending rows may still have zero for both counters.
         ...(targetAttempt === 1 ? { cycle_attempt: 1 } : {}),
         enqueued_at: sql`clock_timestamp()`,
@@ -247,6 +262,7 @@ export class TranscoderService implements OnModuleInit {
           eq(schema.videos.enqueue_state, 'pending'),
           isNull(schema.videos.active_job_id),
           isNull(schema.videos.heartbeat_lease),
+          deadlineGuard(scheduledOnly),
           eq(schema.videos.storage_key, jobData.storageKey),
           or(
             eq(schema.videos.attempt, targetAttempt),
@@ -308,13 +324,30 @@ export class TranscoderService implements OnModuleInit {
     if (appRole !== 'api') {
       setImmediate(() => {
         this.processNextJob().catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
+          const msg = failureSummary(err);
           this.logger.error(`Error in async job execution: ${msg}`);
         });
       });
     }
 
     return 'queued';
+  }
+
+  async purgeExpiredEvidence() {
+    if (this.isShuttingDown) return { resolved: 0, quarantine: 0 };
+    return purgeExpiredEvidence(this.db);
+  }
+
+  private async retireMalformed(raw: string) {
+    if (retryEnabled()) {
+      // RPOPLPUSH already moved the copy. Both worker and recovery observe
+      // the same processing source, even if the first LREM was inconclusive.
+      // A duplicate insert also confirms durable evidence. A rejected commit
+      // must reach the caller's handoff guard without acknowledging Redis.
+      await this.db.transaction((tx) => recordQuarantine(tx, 'processing', raw));
+    }
+    const removed = await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
+    if (!removed) this.logger.warn('Malformed delivery removal unconfirmed.');
   }
 
   /**
@@ -337,12 +370,13 @@ export class TranscoderService implements OnModuleInit {
       );
       if (raw == null) return false;
       moved = true;
-      const job = parseDelivery(raw);
-      if (!job) {
-        this.logger.warn('Discarding malformed transcode delivery.');
-        await this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
+      const job = parseDelivery(raw, retryEnabled());
+      if (!job || (retryEnabled() && !videoUuid.test(job.videoId))) {
+        await this.retireMalformed(raw);
         return false;
       }
+      // A legacy hint is useful only to reconciliation. Never claim it.
+      if (!job.jobId) return false;
       if (this.isShuttingDown) return false; // recover the in-flight copy
       this.activeVideoId = job.videoId;
       let released = false;
@@ -359,7 +393,7 @@ export class TranscoderService implements OnModuleInit {
         );
       } catch (err: unknown) {
         this.logger.warn(
-          `Transcode interrupted for video ${job.videoId}: ${this.sanitizeErrorMessage((err as Error).message || 'unknown error')}`,
+          `Transcode interrupted for video ${job.videoId}: ${failureSummary(err)}`,
         );
       }
       // Only a durable result or confirmed handoff may retire this copy.
@@ -432,6 +466,7 @@ export class TranscoderService implements OnModuleInit {
     let isLockValid = true;
     let renewalTimer: NodeJS.Timeout | null = null;
     let executing = false;
+    let committingReady = false;
     const jobDir = path.join(
       os.tmpdir(),
       'vedora-jobs',
@@ -503,7 +538,7 @@ export class TranscoderService implements OnModuleInit {
         } catch (err: unknown) {
           isLockValid = false;
           this.logger.error(
-            `Heartbeat renewal threw exception for video ${videoId}: ${(err as Error).message}. Aborting.`,
+            `Heartbeat renewal failed for video ${videoId}. Aborting.`,
           );
           await this.ffmpegService.terminateActiveProcess(videoId, 5000);
         }
@@ -535,11 +570,15 @@ export class TranscoderService implements OnModuleInit {
 
       executing = true;
       if (!this.ffmpegService) {
-        throw new Error('FfmpegService is not available for video transcoding');
+        throw new TranscodeFailure(
+          'configuration',
+          'FfmpegService is not available for video transcoding',
+        );
       }
 
       if (!storageKey) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'source_missing',
           `Cannot transcode video ${videoId}: storageKey is missing`,
         );
       }
@@ -552,6 +591,7 @@ export class TranscoderService implements OnModuleInit {
       let hasInput = await this.storageService.downloadObjectToFile(
         storageKey,
         inputPath,
+        true,
       );
 
       if (!hasInput) {
@@ -572,13 +612,12 @@ export class TranscoderService implements OnModuleInit {
         !fs.existsSync(inputPath) ||
         fs.statSync(inputPath).size === 0
       ) {
-        throw new Error(
-          `Video source file not found in storage for key: ${storageKey}`,
-        );
+        throw new TranscodeFailure('source_missing');
       }
 
       if (!isLockValid) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'ownership_lost',
           `Lock lost prior to FFmpeg transcoding for video ${videoId}`,
         );
       }
@@ -601,7 +640,8 @@ export class TranscoderService implements OnModuleInit {
       });
 
       if (!isLockValid) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'ownership_lost',
           `Lock lost during FFmpeg execution for video ${videoId}. Aborting storage uploads.`,
         );
       }
@@ -614,7 +654,8 @@ export class TranscoderService implements OnModuleInit {
         preUploadLockOwner = null;
       }
       if (preUploadLockOwner !== lockToken) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'ownership_lost',
           `Distributed lock lost for video ${videoId} prior to R2 storage upload.`,
         );
       }
@@ -622,7 +663,8 @@ export class TranscoderService implements OnModuleInit {
       // Upload real generated HLS files to storage
       for (const file of transcodeResult.generatedFiles) {
         if (!isLockValid) {
-          throw new Error(
+          throw new TranscodeFailure(
+            'ownership_lost',
             `Lock lost during storage upload for video ${videoId}`,
           );
         }
@@ -633,7 +675,8 @@ export class TranscoderService implements OnModuleInit {
           currentLockOwner = null;
         }
         if (currentLockOwner !== lockToken) {
-          throw new Error(
+          throw new TranscodeFailure(
+            'ownership_lost',
             `Distributed lock lost during storage upload for video ${videoId}`,
           );
         }
@@ -645,8 +688,9 @@ export class TranscoderService implements OnModuleInit {
           file.contentType,
         );
         if (!uploadRes || uploadRes.success === false) {
-          throw new Error(
-            `Failed to upload transcoded asset to storage: ${uploadKey}`,
+          throw new TranscodeFailure(
+            'unknown',
+            'Failed to upload transcoded asset to storage',
           );
         }
       }
@@ -661,11 +705,15 @@ export class TranscoderService implements OnModuleInit {
       }
 
       if (!isLockValid) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'ownership_lost',
           `Lock lost before final status transition for video ${videoId}`,
         );
       }
 
+      // A failed ready write leaves the processing copy for 1.1 recovery.
+      // It is not evidence of a failed media execution.
+      committingReady = true;
       // Database Fencing on Ready: worker can only mark ready if attempt matches
       const [fencedReady] = await this.db
         .update(schema.videos)
@@ -680,21 +728,27 @@ export class TranscoderService implements OnModuleInit {
         .returning({ id: schema.videos.id });
 
       if (!fencedReady) {
-        throw new Error(
+        throw new TranscodeFailure(
+          'ownership_lost',
           `Database fencing prevented commit: video ${videoId} attempt ${targetAttempt} is no longer owned by this worker.`,
         );
       }
 
       onTerminal?.();
       this.logger.log(
-        `FFmpeg transcoding completed successfully for video ${videoId}. Status: ready. Master key: ${masterManifestKey}`,
+        `FFmpeg transcoding completed successfully for video ${videoId}. Status: ready.`,
       );
       return;
     } catch (err: unknown) {
       // A failed claim or readiness read grants no authority to write failure.
-      if (!executing) throw err;
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      const sanitized = this.sanitizeErrorMessage(rawMsg);
+      if (
+        !executing ||
+        committingReady ||
+        !isLockValid ||
+        (err instanceof TranscodeFailure && err.reason === 'ownership_lost')
+      )
+        throw err;
+      const sanitized = failureSummary(err);
       if (this.isShuttingDown) {
         this.logger.warn(
           `Transcoding job for video ${videoId} aborted due to graceful worker shutdown. Preserving state for recovery.`,
@@ -720,7 +774,7 @@ export class TranscoderService implements OnModuleInit {
             );
         } catch (dbErr: unknown) {
           this.logger.warn(
-            `Failed to reset enqueue_state on shutdown for video ${videoId}: ${(dbErr as Error).message}`,
+            `Failed to reset enqueue_state on shutdown for video ${videoId}`,
           );
         }
       } else {
@@ -736,12 +790,12 @@ export class TranscoderService implements OnModuleInit {
 
         if (currentLock !== lockToken) {
           this.logger.warn(
-            `Worker lost Redis lock ownership (${currentLock} !== ${lockToken}) for video ${videoId}. Fenced out from failure transition.`,
+            `Worker lost Redis lock ownership for video ${videoId}. Fenced out from failure transition.`,
           );
         } else {
           const marked = await this.markWorkerJobFailed(
             videoId,
-            sanitized,
+            err,
             targetAttempt,
             lockToken,
           );
@@ -765,9 +819,7 @@ export class TranscoderService implements OnModuleInit {
           try {
             fs.rmSync(jobDir, { recursive: true, force: true });
           } catch (cleanupErr: unknown) {
-            this.logger.warn(
-              `Failed to clean up job directory ${jobDir}: ${(cleanupErr as Error).message}`,
-            );
+            this.logger.warn(`Failed to clean up job directory`);
           }
         }
       } finally {
@@ -898,7 +950,7 @@ export class TranscoderService implements OnModuleInit {
     if (dto.status === 'failed') {
       const marked = await this.markWebhookJobFailed(
         dto.videoId,
-        dto.errorMessage || 'Cloud transcoder reported job failure',
+        'external failure',
         targetAttempt,
       );
       if (!marked) {
@@ -949,9 +1001,7 @@ export class TranscoderService implements OnModuleInit {
       };
     }
 
-    this.logger.log(
-      `Webhook: video ${dto.videoId} marked ready with master manifest ${dto.masterKey}`,
-    );
+    this.logger.log(`Webhook: video ${dto.videoId} marked ready`);
 
     return { success: true, message: 'Video marked ready' };
   }
@@ -1007,20 +1057,13 @@ export class TranscoderService implements OnModuleInit {
     }
   }
 
-  /**
-   * Sanitizes diagnostic error messages by stripping filesystem paths and credential patterns.
-   */
+  // Retain the public helper for callers, but never persist arbitrary text.
   sanitizeErrorMessage(raw: string): string {
-    if (!raw) return 'Unknown error';
-    return raw
-      .replace(/[A-Za-z]:\\[^ \n\r\t"]+/g, '[redacted_path]')
-      .replace(/\/(?:[a-zA-Z0-9._-]+\/)+[a-zA-Z0-9._-]+/g, '[redacted_path]')
-      .replace(/(?:password|secret|token|api_?key)=[^&\s]+/gi, '$1=[redacted]')
-      .trim();
+    return failureSummary(raw);
   }
 
   /**
-   * Safely marks a worker-transcoded video as failed with diagnostic reason and attempt number.
+   * True acknowledges a durable replacement or terminal outcome.
    * STRICT FENCING:
    * 1. Requires exact matching video ID.
    * 2. Requires exact matching attempt number.
@@ -1030,7 +1073,7 @@ export class TranscoderService implements OnModuleInit {
    */
   async markWorkerJobFailed(
     videoId: string,
-    reason: string,
+    reason: unknown,
     attempt: number,
     ownerToken: string,
   ): Promise<boolean> {
@@ -1044,7 +1087,10 @@ export class TranscoderService implements OnModuleInit {
       );
       return false;
     }
-    return this.failJob(workerGuard(videoId, attempt, ownerToken), reason);
+    const guard = workerGuard(videoId, attempt, ownerToken);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'worker', classifyFailure(reason));
+    return this.failJob(guard, failureSummary(reason));
   }
 
   async markWebhookJobFailed(
@@ -1052,7 +1098,10 @@ export class TranscoderService implements OnModuleInit {
     reason: string,
     attempt: number,
   ): Promise<boolean> {
-    return this.failJob(callbackGuard(videoId, attempt), reason);
+    const guard = callbackGuard(videoId, attempt);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'callback', 'callback');
+    return this.failJob(guard, failureSummary(new TranscodeFailure('callback')));
   }
 
   async markSweeperJobFailed(
@@ -1064,7 +1113,15 @@ export class TranscoderService implements OnModuleInit {
     if (recoveryAttempt({ attempt, cycle_attempt: observed.cycle_attempt })) {
       return false;
     }
-    return this.failJob(recoveryGuard(videoId, attempt, observed), reason);
+    const guard = recoveryGuard(videoId, attempt, observed);
+    if (retryEnabled())
+      return commitFailure(this.db, guard, 'sweeper', 'lease_expired');
+    return this.failJob(
+      guard,
+      attempt === MAX_ATTEMPT
+        ? 'Execution identity exhausted'
+        : 'Transcoding job exceeded maximum 3 retry attempts',
+    );
   }
 
   private async failJob(
@@ -1073,7 +1130,7 @@ export class TranscoderService implements OnModuleInit {
   ): Promise<boolean> {
     const [failed] = await this.db
       .update(schema.videos)
-      .set(terminalFields('failed', this.sanitizeErrorMessage(reason)))
+      .set(terminalFields('failed', reason))
       .where(guard)
       .returning({ id: schema.videos.id });
     return Boolean(failed);
@@ -1172,6 +1229,14 @@ export class TranscoderService implements OnModuleInit {
   }
 
   private async recoverExpired(row: RecoveryRow, legacy = false) {
+    if (retryEnabled()) {
+      return commitFailure(
+        this.db,
+        recoveryGuard(row.id, row.attempt, row),
+        'sweeper',
+        'lease_expired',
+      );
+    }
     const next = recoveryAttempt(row);
     if (!next) {
       return this.markSweeperJobFailed(
@@ -1209,9 +1274,8 @@ export class TranscoderService implements OnModuleInit {
     const job = parseDelivery(raw, true);
     const acknowledge = () =>
       this.redisService.lrem(PROCESSING_QUEUE_KEY, 1, raw);
-    if (!job) {
-      this.logger.warn('Discarding malformed processing entry.');
-      await acknowledge();
+    if (!job || (retryEnabled() && !videoUuid.test(job.videoId))) {
+      await this.retireMalformed(raw);
       return;
     }
     if (await this.redisService.get(CACHE_KEYS.transcodeLock(job.videoId)))
@@ -1238,7 +1302,8 @@ export class TranscoderService implements OnModuleInit {
       row = await load();
     } catch (err: unknown) {
       const failure = err as { code?: string; cause?: { code?: string } };
-      if ((failure?.cause?.code ?? failure?.code) !== '22P02') throw err;
+      if (retryEnabled() || (failure?.cause?.code ?? failure?.code) !== '22P02')
+        throw err;
       await acknowledge();
       return;
     }
@@ -1272,6 +1337,40 @@ export class TranscoderService implements OnModuleInit {
     await acknowledge();
   }
 
+  // The due index supports deadline ordering and a stable per-query cutoff.
+  // No Redis call holds a database lock. Reservation rechecks eligibility.
+  async dispatchDueRetries(): Promise<string[]> {
+    if (this.isShuttingDown || !retryEnabled()) return [];
+    const v = schema.videos;
+    const due = await this.db
+      .select(recoveryColumns)
+      .from(v)
+      .where(
+        and(
+          eq(v.status, 'uploaded'),
+          eq(v.enqueue_state, 'pending'),
+          sql`trim(${v.storage_key}) <> ''`,
+          deadlineGuard(true),
+        ),
+      )
+      .orderBy(v.retry_at, v.id)
+      .limit(50);
+    const queued: string[] = [];
+    for (const row of due) {
+      if (this.isShuttingDown || !retryEnabled()) break;
+      try {
+        const outcome = await this.dispatch(
+          this.recoveryJob(row, row.attempt),
+          true,
+        );
+        if (outcome === 'queued') queued.push(row.id);
+      } catch {
+        this.logger.warn(`Retry dispatch unconfirmed for video ${row.id}.`);
+      }
+    }
+    return queued;
+  }
+
   async recoverStuckJobs(thresholdMs = 15 * 60 * 1000): Promise<string[]> {
     const recovered = new Set<string>();
     const v = schema.videos;
@@ -1294,6 +1393,7 @@ export class TranscoderService implements OnModuleInit {
       and(
         eq(v.status, 'uploaded'),
         eq(v.enqueue_state, 'pending'),
+        isNull(v.retry_at),
         sql`${v.updated_at} < clock_timestamp() - interval '10 seconds'`,
       ),
       (row) =>

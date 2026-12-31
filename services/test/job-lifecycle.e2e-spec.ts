@@ -1,11 +1,24 @@
+import { Logger } from '@nestjs/common';
+import { TranscoderProcessor } from '../src/modules/transcoder/transcoder.processor';
 import {
+  MAX_ATTEMPT,
+  deadlineGuard,
+  terminalFields,
   claimGuard,
   workerGuard,
   callbackGuard,
   dispatchId,
   leaseExpiry,
 } from '../src/modules/transcoder/job-lifecycle';
-import { createHmac, randomUUID } from 'node:crypto';
+import {
+  recordDeadLetter,
+  resolveDeadLetter,
+  recordQuarantine,
+} from '../src/modules/transcoder/retry-store';
+import { once } from 'node:events';
+import { createConnection, createServer, type AddressInfo } from 'node:net';
+import { StorageTransferError } from '../src/infra/storage/storage.service';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import {
   mkdirSync,
   mkdtempSync,
@@ -97,7 +110,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 7) {
+  async function migrateThrough(last = 8) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -141,6 +154,263 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       duration: 20,
       uploadId: 'multipart',
     });
+
+  describe('0008 retry storage', () => {
+    const letters = async () =>
+      (
+        await pool.query(
+          'SELECT * FROM transcode_dead_letters ORDER BY attempt',
+        )
+      ).rows;
+    const evidence = (id: string) => ({
+      video_id: id,
+      attempt: 4,
+      cycle_attempt: 1,
+      origin: 'worker' as const,
+      reason: 'invalid_media' as const,
+    });
+
+    it('upgrades populated 0007 without rewriting any video field or inventing evidence', async () => {
+      await migrateThrough(7);
+      for (const [status, attempt] of [
+        ['uploading', 0],
+        ['uploaded', 0],
+        ['processing', 5],
+        ['failed', 6],
+        ['ready', 1],
+      ] as const) {
+        const id = await seed('uploaded', 0);
+        await pool.query(
+          `UPDATE videos SET status=$2, attempt=$3, cycle_attempt=$4,
+           enqueue_state=CASE WHEN $2='processing' THEN 'processing' ELSE 'pending' END,
+           active_job_id=CASE WHEN $2='processing' THEN 'owner' END,
+           heartbeat_lease=CASE WHEN $2='processing' THEN now()+interval '1 minute' END,
+           last_error=CASE WHEN $2='failed' THEN 'prior failure' END WHERE id=$1`,
+          [id, status, attempt, attempt > 3 ? attempt - 3 : attempt],
+        );
+      }
+      const snapshot = async () =>
+        (
+          await pool.query(
+            'SELECT to_jsonb(v) AS data FROM videos v ORDER BY id',
+          )
+        ).rows.map((r) => r.data);
+      const before = await snapshot();
+      await migrateThrough();
+      await migrateThrough();
+      expect(await snapshot()).toEqual(
+        before.map((row) => ({ ...row, retry_at: null })),
+      );
+      expect(await letters()).toEqual([]);
+      expect(
+        (await pool.query('SELECT * FROM transcode_quarantine')).rows,
+      ).toEqual([]);
+      const db = drizzle(pool, { schema });
+      const failed = before.find((row) => row.status === 'failed');
+      await expect(
+        db.transaction((tx) =>
+          resolveDeadLetter(tx, failed.id, failed.attempt),
+        ),
+      ).resolves.toBe(false);
+    });
+
+    it('installs indexed deadlines and retention paths on an empty database', async () => {
+      await migrateThrough();
+      const indexes = (
+        await pool.query(
+          "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public'",
+        )
+      ).rows;
+      const byName = Object.fromEntries(
+        indexes.map((i) => [i.indexname, i.indexdef]),
+      );
+      expect(byName.videos_retry_due_idx).toContain(
+        '(retry_at, id) WHERE (retry_at IS NOT NULL)',
+      );
+      expect(byName.transcode_dead_letters_open_idx).toContain(
+        '(created_at, video_id, attempt) WHERE (resolved_at IS NULL)',
+      );
+      expect(byName.transcode_dead_letters_retention_idx).toContain(
+        '(resolved_at, video_id, attempt) WHERE (resolved_at IS NOT NULL)',
+      );
+      expect(byName.transcode_quarantine_retention_idx).toContain(
+        '(created_at, digest, source, reason)',
+      );
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        'UPDATE videos SET attempt=5, cycle_attempt=2, retry_at=now() WHERE id=$1',
+        [id],
+      );
+      const scheduled = await read(id);
+      expect(scheduled.retry_at).toBeInstanceOf(Date);
+      for (const assignment of [
+        "status='failed'",
+        "enqueue_state='enqueued'",
+        "active_job_id='other'",
+        'heartbeat_lease=now()',
+        'enqueued_at=now()',
+        'cycle_attempt=1',
+        "retry_at='infinity'",
+      ]) {
+        await expect(
+          pool.query('UPDATE videos SET ' + assignment + ' WHERE id=$1', [id]),
+        ).rejects.toMatchObject({
+          code: '23514',
+          constraint: 'videos_retry_at_check',
+        });
+      }
+      expect(await read(id)).toEqual(scheduled);
+    });
+
+    it('allows one writer and one resolution per execution and cascades the history on deletion', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='failed', attempt=4, cycle_attempt=1 WHERE id=$1",
+        [id],
+      );
+      const write = () =>
+        db.transaction((tx) => recordDeadLetter(tx, evidence(id)));
+      const writers = await Promise.allSettled([write(), write()]);
+      expect(writers.filter((w) => w.status === 'fulfilled')).toHaveLength(1);
+      expect(writers).toContainEqual(
+        expect.objectContaining({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            cause: expect.objectContaining({ code: '23505' }),
+          }),
+        }),
+      );
+      expect(await letters()).toEqual([
+        {
+          ...evidence(id),
+          created_at: expect.any(Date),
+          resolved_at: null,
+          replacement_attempt: null,
+        },
+      ]);
+      const resolve = () =>
+        db.transaction((tx) => resolveDeadLetter(tx, id, 4));
+      expect((await Promise.all([resolve(), resolve()])).sort()).toEqual([
+        false,
+        true,
+      ]);
+      const [resolved] = await letters();
+      expect(resolved).toMatchObject({
+        resolved_at: expect.any(Date),
+        replacement_attempt: 5,
+      });
+      await db.transaction((tx) =>
+        recordDeadLetter(tx, { ...evidence(id), attempt: 5 }),
+      );
+      expect(await letters()).toEqual([
+        resolved,
+        expect.objectContaining({ attempt: 5, resolved_at: null }),
+      ]);
+      await pool.query('DELETE FROM videos WHERE id=$1', [id]);
+      expect(await letters()).toEqual([]);
+      await expect(write()).rejects.toMatchObject({ cause: { code: '23503' } });
+    });
+
+    it('rejects invalid evidence and prevents resolving an exhausted identity', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await db.transaction((tx) =>
+        recordDeadLetter(tx, { ...evidence(id), attempt: 2147483647 }),
+      );
+      await expect(
+        db.transaction((tx) => resolveDeadLetter(tx, id, 2147483647)),
+      ).resolves.toBe(false);
+      for (const assignment of [
+        "origin='bad'",
+        "reason='raw diagnostic'",
+        "reason='publication'",
+        'cycle_attempt=4',
+        'attempt=0',
+        'resolved_at=now()',
+        'replacement_attempt=4',
+        'resolved_at=now(), replacement_attempt=1',
+      ]) {
+        await expect(
+          pool.query('UPDATE transcode_dead_letters SET ' + assignment),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+      expect(await letters()).toEqual([
+        expect.objectContaining({
+          attempt: 2147483647,
+          resolved_at: null,
+          replacement_attempt: null,
+        }),
+      ]);
+    });
+
+    it('rolls back a guarded failure when its evidence insert fails', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='processing', enqueue_state='processing', attempt=4, cycle_attempt=1, active_job_id='owner', heartbeat_lease=now()+interval '1 minute' WHERE id=$1",
+        [id],
+      );
+      const before = await read(id);
+      await expect(
+        db.transaction(async (tx) => {
+          const changed = await tx
+            .update(schema.videos)
+            .set(terminalFields('failed', 'Invalid media'))
+            .where(workerGuard(id, 4, 'owner'))
+            .returning({ id: schema.videos.id });
+          expect(changed).toEqual([{ id }]);
+          await recordDeadLetter(tx, evidence(id));
+          await recordDeadLetter(tx, evidence(id));
+        }),
+      ).rejects.toMatchObject({ cause: { code: '23505' } });
+      expect(await read(id)).toEqual(before);
+      expect(await letters()).toEqual([]);
+    });
+
+    it('stores only a digest and fixed quarantine metadata, preserving the first retention clock', async () => {
+      await migrateThrough();
+      const db = drizzle(pool, { schema });
+      const raw = 'malformed-' + randomUUID();
+      const record = (source: 'queue' | 'processing') =>
+        db.transaction((tx) => recordQuarantine(tx, source, raw));
+      expect(
+        (await Promise.all([record('queue'), record('queue')])).sort(),
+      ).toEqual([false, true]);
+      const entries = async () =>
+        (await pool.query('SELECT * FROM transcode_quarantine ORDER BY source'))
+          .rows;
+      const original = await entries();
+      expect(original).toEqual([
+        {
+          digest: createHash('sha256').update(raw).digest('hex'),
+          source: 'queue',
+          reason: 'malformed',
+          created_at: expect.any(Date),
+        },
+      ]);
+      await expect(record('queue')).resolves.toBe(false);
+      expect(await entries()).toEqual(original);
+      await expect(record('processing')).resolves.toBe(true);
+      expect(await entries()).toHaveLength(2);
+      for (const assignment of [
+        "digest='raw'",
+        "reason='raw'",
+        "source='raw'",
+      ]) {
+        await expect(
+          pool.query(
+            'UPDATE transcode_quarantine SET ' +
+              assignment +
+              " WHERE source='queue'",
+          ),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+    });
+  });
 
   it('backfills previous counts and dispatches legacy pending zero as attempt one', async () => {
     await migrateThrough(6);
@@ -602,6 +872,1139 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       }
     });
 
+    describe('Goal 1.2 E', () => {
+      const original = process.env;
+      beforeEach(() => {
+        process.env = { ...original, TRANSCODE_RETRY_ENABLED: 'true' };
+      });
+      afterEach(() => {
+        process.env = original;
+        jest.restoreAllMocks();
+      });
+
+      const lettersFor = async (id: string) =>
+        (
+          await pool.query(
+            'SELECT * FROM transcode_dead_letters WHERE video_id=$1',
+            [id],
+          )
+        ).rows;
+      const copies = () => client.lrange(PROCESSING_QUEUE_KEY, 0, -1);
+      const delivery = (id: string, attempt: number) =>
+        expect.objectContaining({
+          videoId: id,
+          attempt,
+          jobId: dispatchId(id, attempt),
+        });
+      const agePending = (id: string) =>
+        pool.query(
+          "UPDATE videos SET updated_at=now()-interval '1 minute' WHERE id=$1",
+          [id],
+        );
+
+      async function due() {
+        const id = await reserve(2);
+        await pool.query(
+          "UPDATE videos SET enqueue_state='pending', active_job_id=null, enqueued_at=null, retry_at=now()-interval '1 minute' WHERE id=$1",
+          [id],
+        );
+        return id;
+      }
+
+      async function failThirdAttempt() {
+        const id = await reserve(3);
+        await processing(id, true);
+        expect(
+          await makeWorker().markWorkerJobFailed(
+            id,
+            new Error('unknown'),
+            3,
+            'owner',
+          ),
+        ).toBe(true);
+        return id;
+      }
+
+      async function expectReplacement(id: string, attempt: number, cycle: number) {
+        expect(await read(id)).toMatchObject({
+          status: 'uploaded',
+          enqueue_state: 'enqueued',
+          attempt,
+          cycle_attempt: cycle,
+          active_job_id: dispatchId(id, attempt),
+          heartbeat_lease: null,
+          retry_at: null,
+        });
+        expect(await queued()).toEqual([delivery(id, attempt)]);
+        expect(await copies()).toEqual([]);
+      }
+
+      it('admits one of two competing schedulers for 20 rounds', async () => {
+        for (let round = 0; round < 20; round++) {
+          const id = await due();
+          const winners = await Promise.all([
+            makeWorker().dispatchDueRetries(),
+            makeWorker().dispatchDueRetries(),
+          ]);
+          expect(winners.flat()).toEqual([id]);
+          await expectReplacement(id, 2, 2);
+          expect(await lettersFor(id)).toEqual([]);
+          await client.del(QUEUE_KEY);
+        }
+      }, 60000);
+
+      it('resolves exactly one terminal record in owner retry races for 20 rounds', async () => {
+        const retry = () => new VideoService(db, storage as any, makeWorker());
+        for (let round = 0; round < 20; round++) {
+          const id = await failThirdAttempt();
+          const attempts = await Promise.allSettled([
+            retry().retryTranscode(id, 'owner'),
+            retry().retryTranscode(id, 'owner'),
+            retry().retryTranscode(id, 'other'),
+          ]);
+          expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+          expect(attempts.filter((r) => r.status === 'rejected')).toMatchObject([
+            { reason: { status: 400 } },
+            { reason: { status: 404 } },
+          ]);
+          await expectReplacement(id, 4, 1);
+          expect(await lettersFor(id)).toEqual([
+            expect.objectContaining({
+              attempt: 3,
+              resolved_at: expect.any(Date),
+              replacement_attempt: 4,
+            }),
+          ]);
+          await client.del(QUEUE_KEY);
+        }
+      }, 60000);
+
+      it('fences the worker versus signed callback for 20 rounds across both lease states', async () => {
+        for (let round = 0; round < 20; round++) {
+          const id = await reserve(3);
+          const live = round % 2 === 0;
+          await processing(id, live);
+          const [marked, callback] = await Promise.all([
+            makeWorker().markWorkerJobFailed(id, new Error('unknown'), 3, 'owner'),
+            signed(id, 3, 'failed'),
+          ]);
+          expect(marked).toBe(live);
+          expect(callback.message).toBe(
+            live
+              ? 'Fenced out: failure not registered'
+              : 'Transcoding failure registered',
+          );
+          expect(await read(id)).toMatchObject({
+            ...cleared,
+            status: 'failed',
+            attempt: 3,
+            cycle_attempt: 3,
+            retry_at: null,
+          });
+          expect(await lettersFor(id)).toEqual([
+            expect.objectContaining({
+              attempt: 3,
+              origin: live ? 'worker' : 'callback',
+              resolved_at: null,
+            }),
+          ]);
+          expect(await queued()).toEqual([]);
+          expect(await copies()).toEqual([]);
+        }
+      }, 60000);
+
+      it('recovers expired leases once without displacing renewing owners for 20 rounds', async () => {
+        for (let round = 0; round < 20; round++) {
+          const expired = await reserve(3);
+          const active = await reserve();
+          await processing(expired, false);
+          await processing(active, true);
+          const [a, b, renewed] = await Promise.all([
+            makeWorker().recoverStuckJobs(),
+            makeWorker().recoverStuckJobs(),
+            db
+              .update(schema.videos)
+              .set({ heartbeat_lease: leaseExpiry(active) })
+              .where(workerGuard(active, 1, 'owner'))
+              .returning({ id: schema.videos.id }),
+          ]);
+          expect([...a, ...b]).toEqual([expired]);
+          expect(renewed).toEqual([{ id: active }]);
+          expect(await read(active)).toMatchObject({
+            status: 'processing',
+            active_job_id: 'owner',
+            attempt: 1,
+            cycle_attempt: 1,
+          });
+          expect(await lettersFor(active)).toEqual([]);
+          expect(await read(expired)).toMatchObject({
+            ...cleared,
+            status: 'failed',
+            attempt: 3,
+            cycle_attempt: 3,
+          });
+          expect(await lettersFor(expired)).toEqual([
+            expect.objectContaining({
+              attempt: 3,
+              origin: 'sweeper',
+              reason: 'lease_expired',
+              resolved_at: null,
+            }),
+          ]);
+          expect(await queued()).toEqual([]);
+          expect(await copies()).toEqual([]);
+        }
+      }, 60000);
+
+      // Faults below are injected at persistence or transport boundaries.
+      // Recreating a service does not simulate a full process restart.
+      const terminalWorker = (
+        download = jest
+          .fn()
+          .mockRejectedValue(new StorageTransferError('source_missing')),
+      ) =>
+        makeWorker(
+          { downloadObjectToFile: download },
+          { terminateActiveProcess: jest.fn() },
+        );
+
+      it('rolls back before commit and recovers the processing copy after database repair', async () => {
+        const id = await reserve(3);
+        const raw = JSON.stringify(payload(id, 3));
+        await client.rpush(QUEUE_KEY, raw);
+        await pool.query(`
+              CREATE FUNCTION reject_letter() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'injected commit failure'; END $$;
+              CREATE CONSTRAINT TRIGGER reject_at_commit AFTER INSERT ON transcode_dead_letters
+              DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION reject_letter();
+            `);
+        await terminalWorker().processNextJob();
+        expect(await copies()).toEqual([raw]);
+        expect(await queued()).toEqual([]);
+        expect(await lettersFor(id)).toEqual([]);
+        expect(await read(id)).toMatchObject({
+          status: 'processing',
+          attempt: 3,
+          cycle_attempt: 3,
+        });
+        await pool.query('DROP TRIGGER reject_at_commit ON transcode_dead_letters');
+        await pool.query(
+          "UPDATE videos SET heartbeat_lease=now()-interval '1 minute' WHERE id=$1",
+          [id],
+        );
+        expect(await makeWorker().recoverStuckJobs()).toEqual([id]);
+        expect(await read(id)).toMatchObject({
+          ...cleared,
+          status: 'failed',
+          attempt: 3,
+          cycle_attempt: 3,
+        });
+        expect(await lettersFor(id)).toEqual([
+          expect.objectContaining({
+            attempt: 3,
+            origin: 'sweeper',
+            reason: 'lease_expired',
+          }),
+        ]);
+        expect(await copies()).toEqual([]);
+        expect(await queued()).toEqual([]);
+      });
+
+      it('repairs a committed owner retry interrupted after commit before publication', async () => {
+        const id = await failThirdAttempt();
+        const service = makeWorker();
+        jest
+          .spyOn(service, 'enqueueTranscodeJob')
+          .mockRejectedValueOnce(new Error('interrupted'));
+        const owner = new VideoService(db, storage as any, service);
+        await expect(owner.retryTranscode(id, 'owner')).rejects.toThrow(
+          'interrupted',
+        );
+        expect(await read(id)).toMatchObject({
+          ...cleared,
+          status: 'uploaded',
+          attempt: 4,
+          cycle_attempt: 1,
+          retry_at: null,
+        });
+        const resolved = await lettersFor(id);
+        expect(resolved).toEqual([
+          expect.objectContaining({
+            attempt: 3,
+            resolved_at: expect.any(Date),
+            replacement_attempt: 4,
+          }),
+        ]);
+        expect(await queued()).toEqual([]);
+        await agePending(id);
+        expect(await makeWorker().recoverStuckJobs()).toEqual([id]);
+        await expectReplacement(id, 4, 1);
+        expect(await lettersFor(id)).toEqual(resolved);
+      });
+
+      it('executes one attempt after push response loss and duplicate publication', async () => {
+        const id = await due();
+        jest.spyOn(adapter, 'rpush').mockImplementationOnce(async (key, raw) => {
+          await client.rpush(key, raw);
+          throw new Error('response lost after push');
+        });
+        expect(await makeWorker().dispatchDueRetries()).toEqual([]);
+        expect(await queued()).toEqual([delivery(id, 2)]);
+        expect(await read(id)).toMatchObject({
+          enqueue_state: 'pending',
+          attempt: 2,
+          cycle_attempt: 2,
+          retry_at: null,
+        });
+        await agePending(id);
+        expect(await makeWorker().recoverStuckJobs()).toEqual([id]);
+        expect(await queued()).toEqual([delivery(id, 2), delivery(id, 2)]);
+        const download = jest
+          .fn()
+          .mockRejectedValue(new StorageTransferError('source_missing'));
+        await terminalWorker(download).processNextJob();
+        await terminalWorker(download).processNextJob();
+        await makeWorker().recoverStuckJobs();
+        expect(download).toHaveBeenCalledTimes(1);
+        expect(await read(id)).toMatchObject({
+          ...cleared,
+          status: 'failed',
+          attempt: 2,
+          cycle_attempt: 2,
+        });
+        expect(await lettersFor(id)).toEqual([
+          expect.objectContaining({ attempt: 2, reason: 'source_missing' }),
+        ]);
+        expect(await copies()).toEqual([]);
+        expect(await queued()).toEqual([]);
+      });
+
+      it('reconciles a terminal copy interrupted before acknowledgment without a second execution', async () => {
+        const id = await reserve();
+        const raw = JSON.stringify(payload(id));
+        await client.rpush(QUEUE_KEY, raw);
+        jest
+          .spyOn(adapter, 'lrem')
+          .mockRejectedValueOnce(new Error('ack unavailable'));
+        await terminalWorker().processNextJob();
+        const failed = await read(id);
+        const saved = await lettersFor(id);
+        expect(failed).toMatchObject({
+          ...cleared,
+          status: 'failed',
+          attempt: 1,
+          cycle_attempt: 1,
+        });
+        expect(saved).toEqual([
+          expect.objectContaining({
+            attempt: 1,
+            origin: 'worker',
+            reason: 'source_missing',
+          }),
+        ]);
+        expect(await copies()).toEqual([raw]);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await queued()).toEqual([]);
+        expect(await read(id)).toEqual(failed);
+        expect(await lettersFor(id)).toEqual(saved);
+      });
+
+      it('drains a multi-page backlog after Redis restoration without stranding due rows', async () => {
+        const ids: string[] = [];
+        for (let i = 0; i < 105; i++) ids.push(await due());
+        Object.assign(adapter, { isConnected: false });
+        expect(await makeWorker().dispatchDueRetries()).toEqual([]);
+        expect(await queued()).toEqual([]);
+        expect(
+          (await pool.query('SELECT id FROM videos WHERE retry_at IS NULL'))
+            .rowCount,
+        ).toBe(50);
+        Object.assign(adapter, { isConnected: true });
+        await pool.query(
+          "UPDATE videos SET updated_at=now()-interval '1 minute' WHERE retry_at IS NULL",
+        );
+        const repaired = await makeWorker().recoverStuckJobs();
+        expect(repaired).toHaveLength(50);
+        const scheduled = makeWorker();
+        const first = await scheduled.dispatchDueRetries();
+        const second = await scheduled.dispatchDueRetries();
+        expect(first).toHaveLength(50);
+        expect(second).toHaveLength(5);
+        expect([...repaired, ...first, ...second].sort()).toEqual(ids.sort());
+        expect(await scheduled.dispatchDueRetries()).toEqual([]);
+        expect((await queued()).map((job) => job.jobId).sort()).toEqual(
+          ids.map((id) => dispatchId(id, 2)).sort(),
+        );
+        const rows = await pool.query('SELECT * FROM videos');
+        expect(rows.rowCount).toBe(ids.length);
+        for (const row of rows.rows) {
+          expect(row).toMatchObject({
+            status: 'uploaded',
+            enqueue_state: 'enqueued',
+            active_job_id: dispatchId(row.id, 2),
+            retry_at: null,
+            attempt: 2,
+            cycle_attempt: 2,
+          });
+        }
+        expect(
+          (await pool.query('SELECT video_id FROM transcode_dead_letters')).rows,
+        ).toEqual([]);
+        expect(await copies()).toEqual([]);
+      }, 60000);
+    });
+
+    describe('Goal 1.2 D dead-letter operations', () => {
+      const original = process.env;
+      const marker = 'synthetic-sensitive-' + randomUUID();
+      const letters = async () =>
+        (
+          await pool.query(
+            'SELECT * FROM transcode_dead_letters ORDER BY attempt',
+          )
+        ).rows;
+      const quarantine = async () =>
+        (await pool.query('SELECT * FROM transcode_quarantine')).rows;
+      const copies = () => client.lrange(PROCESSING_QUEUE_KEY, 0, -1);
+      const digest = (raw: string) =>
+        createHash('sha256').update(raw).digest('hex');
+      const enablePurge = () => {
+        process.env.TRANSCODE_DLQ_PURGE_ENABLED = 'true';
+      };
+      beforeEach(() => {
+        process.env = { ...original, TRANSCODE_RETRY_ENABLED: 'true' };
+        delete process.env.TRANSCODE_DLQ_PURGE_ENABLED;
+      });
+      afterEach(() => {
+        process.env = original;
+        jest.restoreAllMocks();
+      });
+
+      it('keeps failures open until one current owner wins, preserving earlier history and using fresh metadata', async () => {
+        const id = await reserve(3);
+        await processing(id, true);
+        const service = makeWorker();
+        const owner = new VideoService(db, storage as any, service);
+        await expect(
+          service.markWorkerJobFailed(id, new Error(marker), 3, 'owner'),
+        ).resolves.toBe(true);
+        const open = await letters();
+        expect(open).toEqual([
+          expect.objectContaining({
+            attempt: 3,
+            reason: 'unknown',
+            resolved_at: null,
+          }),
+        ]);
+        expect(JSON.stringify(open)).not.toContain(marker);
+        expect((await read(id)).last_error).not.toContain(marker);
+        await service.dispatchDueRetries();
+        await service.recoverStuckJobs();
+        expect(await queued()).toEqual([]);
+        await pool.query(
+          "UPDATE videos SET user_id='current', storage_key='fresh.mp4' WHERE id=$1",
+          [id],
+        );
+        await expect(owner.retryTranscode(id, 'owner')).rejects.toMatchObject({
+          status: 404,
+        });
+        expect(await letters()).toEqual(open);
+        expect(await queued()).toEqual([]);
+        const results = await Promise.allSettled([
+          owner.retryTranscode(id, 'current'),
+          owner.retryTranscode(id, 'current'),
+        ]);
+        expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+        expect(results.filter((r) => r.status === 'rejected')).toEqual([
+          expect.objectContaining({
+            reason: expect.objectContaining({ status: 400 }),
+          }),
+        ]);
+        expect(await queued()).toEqual([
+          expect.objectContaining({
+            videoId: id,
+            userId: 'current',
+            storageKey: 'fresh.mp4',
+            attempt: 4,
+            jobId: dispatchId(id, 4),
+          }),
+        ]);
+        const resolved = await letters();
+        expect(resolved).toEqual([
+          {
+            ...open[0],
+            resolved_at: expect.any(Date),
+            replacement_attempt: 4,
+          },
+        ]);
+        await processing(id, true);
+        await service.markWorkerJobFailed(id, new Error(marker), 4, 'owner');
+        expect(await letters()).toEqual([
+          resolved[0],
+          expect.objectContaining({ attempt: 4, resolved_at: null }),
+        ]);
+        await pool.query('DELETE FROM videos WHERE id=$1', [id]);
+        expect(await letters()).toEqual([]);
+      });
+
+      it('commits digest-only evidence before removal and deduplicates a failed acknowledgment across worker and sweep', async () => {
+        const id = await reserve();
+        const before = await read(id);
+        const raw = JSON.stringify({ ...payload(id), jobId: marker });
+        const remove = jest.spyOn(adapter, 'lrem');
+        let atRemoval: unknown[] = [];
+        remove.mockImplementationOnce(async () => {
+          atRemoval = await quarantine();
+          throw new Error(marker);
+        });
+        await client.rpush(QUEUE_KEY, raw);
+        await makeWorker().processNextJob();
+        expect(atRemoval).toEqual([
+          {
+            digest: digest(raw),
+            created_at: expect.any(Date),
+            source: 'processing',
+            reason: 'malformed',
+          },
+        ]);
+        expect(await copies()).toEqual([raw]);
+        await client.rpush(PROCESSING_QUEUE_KEY, raw);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual(atRemoval);
+        expect(await letters()).toEqual([]);
+        expect(await read(id)).toEqual(before);
+        expect(await queued()).toEqual([]);
+      });
+
+      it('retains malformed copies during evidence write failures, then quarantines without replay or raw logging', async () => {
+        const raw = '{' + marker;
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+        await pool.query('ALTER TABLE transcode_quarantine RENAME TO paused');
+        await client.rpush(QUEUE_KEY, raw);
+        const service = makeWorker();
+        await service.processNextJob();
+        expect(await copies()).toEqual([raw]);
+        await service.recoverStuckJobs();
+        expect(await copies()).toEqual([raw]);
+        await pool.query('ALTER TABLE paused RENAME TO transcode_quarantine');
+        await service.recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest(raw) }),
+        ]);
+        expect(await queued()).toEqual([]);
+        expect(
+          JSON.stringify([warn.mock.calls, error.mock.calls, log.mock.calls]),
+        ).not.toContain(marker);
+      });
+
+      it('quarantines invalid UUIDs before lock acquisition and distinguishes obsolete and legacy deliveries', async () => {
+        const id = await reserve(2);
+        await processing(id, true);
+        const current = await read(id);
+        const invalid = JSON.stringify(payload(marker));
+        const legacy = JSON.stringify({
+          videoId: id,
+          attempts: 2,
+          storageKey: 'raw.mp4',
+          resolutions: ['720p'],
+        });
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        const error = jest
+          .spyOn(Logger.prototype, 'error')
+          .mockImplementation();
+        const log = jest.spyOn(Logger.prototype, 'log').mockImplementation();
+        const lock = jest.spyOn(adapter, 'setnxWithExpiry');
+        await client.rpush(QUEUE_KEY, invalid);
+        await makeWorker().processNextJob();
+        expect(lock).not.toHaveBeenCalled();
+        expect(await copies()).toEqual([]);
+        await client.rpush(
+          PROCESSING_QUEUE_KEY,
+          invalid,
+          JSON.stringify(payload(id, 1)),
+          legacy,
+        );
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([legacy]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest(invalid) }),
+        ]);
+        expect(await read(id)).toEqual(current);
+        expect(
+          JSON.stringify([warn.mock.calls, error.mock.calls, log.mock.calls]),
+        ).not.toContain(marker);
+      });
+
+      it('does not expose raw Redis removal errors and retains evidence for retry', async () => {
+        const raw = '{' + marker;
+        const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation();
+        jest.spyOn(client, 'lrem').mockRejectedValueOnce(new Error(marker));
+        await client.rpush(QUEUE_KEY, raw);
+        await makeWorker().processNextJob();
+        expect(await copies()).toEqual([raw]);
+        const saved = await quarantine();
+        expect(saved).toEqual([
+          expect.objectContaining({ digest: digest(raw) }),
+        ]);
+        expect(JSON.stringify(warn.mock.calls)).not.toContain(marker);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual(saved);
+      });
+
+      it('records empty deliveries and reconciles zero removals', async () => {
+        jest.spyOn(adapter, 'lrem').mockResolvedValueOnce(0);
+        await client.rpush(QUEUE_KEY, '');
+        await makeWorker().processNextJob();
+        expect(await copies()).toEqual(['']);
+        await makeWorker().recoverStuckJobs();
+        expect(await copies()).toEqual([]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: digest('') }),
+        ]);
+      });
+
+      it('preserves evidence while paused and deletes only expired resolved and quarantine rows in bounded batches', async () => {
+        const id = await seed('uploaded', 0);
+        await pool.query(
+          "UPDATE videos SET status='failed',attempt=103,cycle_attempt=1 WHERE id=$1",
+          [id],
+        );
+        await pool.query(
+          `
+          INSERT INTO transcode_dead_letters
+            (video_id, attempt, cycle_attempt, origin, reason, created_at, resolved_at, replacement_attempt)
+          SELECT $1, n, 1, 'worker', 'unknown', now() - interval '60 days',
+            CASE WHEN n <= 101 THEN now() - interval '30 days 1 minute'
+                 WHEN n = 102 THEN now() - interval '30 days' + interval '1 minute' END,
+            CASE WHEN n < 103 THEN n + 1 END
+          FROM generate_series(1,103) n`,
+          [id],
+        );
+        await pool.query(`
+          INSERT INTO transcode_quarantine (digest, source, reason, created_at)
+          SELECT lpad(n::text,64,'0'), 'processing', 'malformed',
+            CASE WHEN n <= 101 THEN now() - interval '7 days 1 minute'
+                 ELSE now() - interval '7 days' + interval '1 minute' END
+          FROM generate_series(1,102) n`);
+        const service = makeWorker();
+        const processor = new TranscoderProcessor(service);
+        process.env.APP_ROLE = 'worker';
+        await processor.handleEvidenceRetention();
+        enablePurge();
+        delete process.env.TRANSCODE_RETRY_ENABLED;
+        await processor.handleEvidenceRetention();
+        process.env.TRANSCODE_RETRY_ENABLED = 'true';
+        process.env.APP_ROLE = 'api';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toHaveLength(103);
+        expect(await quarantine()).toHaveLength(102);
+        process.env.APP_ROLE = 'monolith';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toHaveLength(3);
+        expect(await quarantine()).toHaveLength(2);
+        process.env.APP_ROLE = 'worker';
+        await processor.handleEvidenceRetention();
+        expect(await letters()).toEqual([
+          expect.objectContaining({ attempt: 102, replacement_attempt: 103 }),
+          expect.objectContaining({ attempt: 103, resolved_at: null }),
+        ]);
+        expect(await quarantine()).toEqual([
+          expect.objectContaining({ digest: '102'.padStart(64, '0') }),
+        ]);
+        expect((await read(id)).status).toBe('failed');
+        expect(await queued()).toEqual([]);
+      });
+
+      it('keeps purging off by default and prevents overlapping local scans', async () => {
+        const service = makeWorker();
+        const processor = new TranscoderProcessor(service);
+        process.env.APP_ROLE = 'worker';
+        const purge = jest.spyOn(service, 'purgeExpiredEvidence');
+        await processor.handleEvidenceRetention();
+        expect(purge).not.toHaveBeenCalled();
+        enablePurge();
+        let rejectScan!: (error: Error) => void;
+        purge.mockImplementationOnce(
+          () =>
+            new Promise((_, reject) => {
+              rejectScan = reject;
+            }),
+        );
+        const first = processor.handleEvidenceRetention();
+        await processor.handleEvidenceRetention();
+        expect(purge).toHaveBeenCalledTimes(1);
+        rejectScan(new Error(marker));
+        await first;
+        await processor.handleEvidenceRetention();
+        expect(purge).toHaveBeenCalledTimes(2);
+      });
+    });
+
+    describe('Goal 1.2 C guarded scheduling', () => {
+      const original = process.env;
+      beforeEach(() => {
+        process.env = { ...original, TRANSCODE_RETRY_ENABLED: 'true' };
+      });
+      afterEach(() => {
+        process.env = original;
+      });
+      const letters = async () =>
+        (
+          await pool.query(
+            'SELECT * FROM transcode_dead_letters ORDER BY attempt',
+          )
+        ).rows;
+      async function schedule(when = '-1 minute') {
+        const id = await reserve(2);
+        await pool.query(
+          "UPDATE videos SET enqueue_state='pending',active_job_id=null,enqueued_at=null,updated_at=clock_timestamp()-interval '1 hour',retry_at=statement_timestamp()+$2::interval WHERE id=$1",
+          [id, when],
+        );
+        return id;
+      }
+
+      it('admits the exact deadline and later, through both reservation guards', async () => {
+        const id = await schedule();
+        await pool.query(
+          "UPDATE videos SET retry_at='2026-01-01 00:00:00+00' WHERE id=$1",
+          [id],
+        );
+        for (const scheduled of [true, false]) {
+          const query = db
+            .select({ id: schema.videos.id })
+            .from(schema.videos)
+            .where(deadlineGuard(scheduled))
+            .toSQL();
+          expect(query.sql).toContain('statement_timestamp()');
+          for (const offset of [-1, 0, 1]) {
+            const frozen = query.sql.replaceAll(
+              'statement_timestamp()',
+              "(timestamptz '2026-01-01 00:00:00+00' + interval '" +
+                offset +
+                " microseconds')",
+            );
+            expect((await pool.query(frozen, query.params)).rowCount).toBe(
+              offset < 0 ? 0 : 1,
+            );
+          }
+        }
+      });
+
+      it('prevents manual, sweep and scheduled bypass under clock skew, through pause and recreation', async () => {
+        const id = await schedule('1 minute');
+        const before = await read(id);
+        const a = makeWorker();
+        jest.useFakeTimers({
+          doNotFake: [
+            'nextTick',
+            'setTimeout',
+            'setImmediate',
+            'setInterval',
+            'performance',
+          ],
+        });
+        try {
+          jest.setSystemTime(new Date('2100-01-01T00:00:00Z'));
+          await expect(
+            a.enqueueManualTranscode(id, 'owner'),
+          ).rejects.toMatchObject({ status: 409 });
+          await expect(video.retryTranscode(id, 'owner')).rejects.toMatchObject(
+            { status: 400 },
+          );
+          expect(await a.enqueueTranscodeJob(payload(id, 2))).toBe(false);
+          expect(await a.dispatchDueRetries()).toEqual([]);
+          expect(await a.recoverStuckJobs()).toEqual([]);
+          expect(await read(id)).toEqual(before);
+          delete process.env.TRANSCODE_RETRY_ENABLED;
+          await pool.query(
+            "UPDATE videos SET retry_at=clock_timestamp()-interval '1 minute' WHERE id=$1",
+            [id],
+          );
+          await expect(
+            a.enqueueManualTranscode(id, 'owner'),
+          ).rejects.toMatchObject({ status: 409 });
+          expect(await a.dispatchDueRetries()).toEqual([]);
+          expect(await a.recoverStuckJobs()).toEqual([]);
+          expect(await queued()).toEqual([]);
+          jest.setSystemTime(new Date('2000-01-01T00:00:00Z'));
+          process.env.TRANSCODE_RETRY_ENABLED = 'true';
+          const winners = await Promise.all([
+            makeWorker().dispatchDueRetries(),
+            makeWorker().dispatchDueRetries(),
+          ]);
+          expect(winners.flat()).toEqual([id]);
+          expect(await read(id)).toMatchObject({
+            attempt: 2,
+            cycle_attempt: 2,
+            retry_at: null,
+            active_job_id: dispatchId(id, 2),
+          });
+          expect(await queued()).toEqual([
+            expect.objectContaining({ videoId: id, attempt: 2 }),
+          ]);
+        } finally {
+          jest.useRealTimers();
+        }
+      });
+
+      it('dispatches at most 50 in deadline then ID order, draining the remainder on the next tick', async () => {
+        for (let n = 0; n < 52; n++) await schedule();
+        await pool.query(
+          "UPDATE videos SET retry_at=statement_timestamp()-interval '1 minute'",
+        );
+        await pool.query(
+          "UPDATE videos SET retry_at=retry_at-interval '1 minute' WHERE id=(SELECT id FROM videos ORDER BY id DESC LIMIT 1)",
+        );
+        const ids = (
+          await pool.query('SELECT id FROM videos ORDER BY retry_at,id')
+        ).rows.map((row) => row.id);
+        const a = makeWorker();
+        expect(await a.dispatchDueRetries()).toEqual(ids.slice(0, 50));
+        expect(await a.dispatchDueRetries()).toEqual(ids.slice(50));
+        expect((await queued()).map((item) => item.videoId)).toEqual(ids);
+      });
+
+      it('compensates a zero push and resumes the same attempt without another deadline', async () => {
+        const id = await schedule();
+        jest.spyOn(adapter, 'rpush').mockResolvedValueOnce(0);
+        expect(await makeWorker().dispatchDueRetries()).toEqual([]);
+        expect(await read(id)).toMatchObject({
+          attempt: 2,
+          cycle_attempt: 2,
+          enqueue_state: 'pending',
+          active_job_id: null,
+          retry_at: null,
+        });
+        expect(await queued()).toEqual([]);
+        expect(await makeWorker().dispatchDueRetries()).toEqual([]);
+        await makeWorker().enqueueManualTranscode(id, 'owner');
+        expect(await queued()).toEqual([
+          expect.objectContaining({ jobId: dispatchId(id, 2) }),
+        ]);
+      });
+
+      it('schedules two worker retries, fences old callbacks and records only the exhausted attempt', async () => {
+        const id = await reserve();
+        await pool.query(
+          'UPDATE videos SET attempt=4,active_job_id=$2 WHERE id=$1',
+          [id, dispatchId(id, 4)],
+        );
+        await client.rpush(QUEUE_KEY, JSON.stringify(payload(id, 4)));
+        const downloadObjectToFile = jest
+          .fn()
+          .mockRejectedValue(new StorageTransferError('timeout'));
+        for (const attempt of [4, 5, 6]) {
+          const worker = makeWorker(
+            { downloadObjectToFile },
+            { terminateActiveProcess: jest.fn() },
+          );
+          const start = (
+            await pool.query('SELECT clock_timestamp() AS instant')
+          ).rows[0].instant;
+          await worker.processNextJob();
+          expect(downloadObjectToFile).toHaveBeenCalledTimes(attempt - 3);
+          expect(await client.llen(PROCESSING_QUEUE_KEY)).toBe(0);
+          expect(await queued()).toEqual([]);
+          const row = await read(id);
+          await expect(signed(id, attempt, 'failed')).resolves.toMatchObject({
+            success: false,
+          });
+          expect(await read(id)).toEqual(row);
+          if (attempt === 6) {
+            expect(row).toMatchObject({
+              ...cleared,
+              status: 'failed',
+              attempt: 6,
+              cycle_attempt: 3,
+              retry_at: null,
+            });
+            expect(await letters()).toEqual([
+              expect.objectContaining({
+                origin: 'worker',
+                reason: 'timeout',
+                attempt: 6,
+                cycle_attempt: 3,
+              }),
+            ]);
+            break;
+          }
+          const end = (await pool.query('SELECT clock_timestamp() AS instant'))
+            .rows[0].instant;
+          const min = attempt === 4 ? 15000 : 30000;
+          expect(row).toMatchObject({
+            ...cleared,
+            status: 'uploaded',
+            attempt: attempt + 1,
+            cycle_attempt: attempt - 2,
+          });
+          expect(row.retry_at.getTime()).toBeGreaterThanOrEqual(
+            start.getTime() + min,
+          );
+          expect(row.retry_at.getTime()).toBeLessThanOrEqual(
+            end.getTime() + 2 * min,
+          );
+          expect(await letters()).toEqual([]);
+          expect(await worker.dispatchDueRetries()).toEqual([]);
+          await pool.query(
+            "UPDATE videos SET retry_at=clock_timestamp()-interval '1 second' WHERE id=$1",
+            [id],
+          );
+          expect(await makeWorker().dispatchDueRetries()).toEqual([id]);
+        }
+      });
+
+      it('serializes lease recovery against renewals and competing sweepers without pushing immediately', async () => {
+        const active = await reserve(),
+          expired = await reserve(),
+          exhausted = await reserve(3);
+        await processing(active, true);
+        await processing(expired, false);
+        await processing(exhausted, false);
+        const [a, b, renewed] = await Promise.all([
+          makeWorker().recoverStuckJobs(),
+          makeWorker().recoverStuckJobs(),
+          db
+            .update(schema.videos)
+            .set({ heartbeat_lease: leaseExpiry(active) })
+            .where(workerGuard(active, 1, 'owner'))
+            .returning({ id: schema.videos.id }),
+        ]);
+        expect([...a, ...b].sort()).toEqual([expired, exhausted].sort());
+        expect(renewed).toEqual([{ id: active }]);
+        expect(await read(active)).toMatchObject({
+          status: 'processing',
+          attempt: 1,
+          active_job_id: 'owner',
+        });
+        const replacement = await read(expired);
+        expect(replacement).toMatchObject({
+          ...cleared,
+          status: 'uploaded',
+          attempt: 2,
+          cycle_attempt: 2,
+          retry_at: expect.any(Date),
+        });
+        expect(await makeWorker().recoverStuckJobs()).toEqual([]);
+        expect(await read(expired)).toEqual(replacement);
+        expect(await queued()).toEqual([]);
+        expect(await letters()).toEqual([
+          expect.objectContaining({
+            video_id: exhausted,
+            origin: 'sweeper',
+            reason: 'lease_expired',
+            attempt: 3,
+          }),
+        ]);
+      });
+
+      it('rolls back worker failure and keeps the processing entry when its dead letter cannot commit', async () => {
+        const id = await reserve();
+        const item = JSON.stringify(payload(id));
+        await client.rpush(QUEUE_KEY, item);
+        await pool.query(
+          'ALTER TABLE transcode_dead_letters ADD CONSTRAINT reject_evidence CHECK (false)',
+        );
+        const source = {
+          downloadObjectToFile: jest
+            .fn()
+            .mockRejectedValue(new StorageTransferError('source_missing')),
+        };
+        await makeWorker(source, {
+          terminateActiveProcess: jest.fn(),
+        }).processNextJob();
+        expect(source.downloadObjectToFile).toHaveBeenCalledTimes(1);
+        expect(await read(id)).toMatchObject({
+          status: 'processing',
+          attempt: 1,
+          retry_at: null,
+        });
+        expect(await letters()).toEqual([]);
+        expect(await client.lrange(PROCESSING_QUEUE_KEY, 0, -1)).toEqual([
+          item,
+        ]);
+      });
+
+      it('wins one signed terminal write and resolves it transactionally during pause', async () => {
+        const id = await reserve();
+        await processing(id, false);
+        const responses = await Promise.all([
+          signed(id, 1, 'failed'),
+          signed(id, 1, 'failed'),
+        ]);
+        expect(
+          responses.filter(
+            (r) => r.message === 'Transcoding failure registered',
+          ),
+        ).toHaveLength(1);
+        expect(await letters()).toEqual([
+          expect.objectContaining({
+            origin: 'callback',
+            reason: 'callback',
+            attempt: 1,
+            resolved_at: null,
+          }),
+        ]);
+        delete process.env.TRANSCODE_RETRY_ENABLED;
+        await pool.query(
+          'ALTER TABLE transcode_dead_letters ADD CONSTRAINT reject_replay CHECK (resolved_at IS NULL)',
+        );
+        await expect(video.retryTranscode(id, 'owner')).rejects.toThrow();
+        expect(await read(id)).toMatchObject({ status: 'failed', attempt: 1 });
+        expect(redis.rpush).not.toHaveBeenCalled();
+        await pool.query(
+          'ALTER TABLE transcode_dead_letters DROP CONSTRAINT reject_replay',
+        );
+        await video.retryTranscode(id, 'owner');
+        expect(await letters()).toEqual([
+          expect.objectContaining({
+            resolved_at: expect.any(Date),
+            replacement_attempt: 2,
+          }),
+        ]);
+        expect(redis.rpush).toHaveBeenCalledTimes(1);
+      });
+
+      it('refuses stale owners and stops at the SQL integer limit without wraparound', async () => {
+        const id = await reserve();
+        await processing(id, true);
+        await pool.query('UPDATE videos SET attempt=$2 WHERE id=$1', [
+          id,
+          MAX_ATTEMPT,
+        ]);
+        const error = new StorageTransferError('timeout');
+        expect(
+          await worker.markWorkerJobFailed(id, error, MAX_ATTEMPT, 'stale'),
+        ).toBe(false);
+        expect(await letters()).toEqual([]);
+        expect(
+          await worker.markWorkerJobFailed(id, error, MAX_ATTEMPT, 'owner'),
+        ).toBe(true);
+        expect(await read(id)).toMatchObject({
+          status: 'failed',
+          attempt: MAX_ATTEMPT,
+          retry_at: null,
+        });
+        expect(await letters()).toEqual([
+          expect.objectContaining({
+            origin: 'worker',
+            attempt: MAX_ATTEMPT,
+            reason: 'timeout',
+          }),
+        ]);
+        await expect(video.retryTranscode(id, 'owner')).rejects.toMatchObject({
+          status: 400,
+        });
+      });
+      it.each([null, '   ', '\t', '\u00a0'])(
+        'terminates an expired attempt with unusable source %j',
+        async (key) => {
+          const id = await reserve();
+          await processing(id, false);
+          await pool.query('UPDATE videos SET storage_key=$2 WHERE id=$1', [
+            id,
+            key,
+          ]);
+          await makeWorker().recoverStuckJobs();
+          expect(await read(id)).toMatchObject({
+            status: 'failed',
+            attempt: 1,
+            retry_at: null,
+          });
+          expect(await letters()).toEqual([
+            expect.objectContaining({
+              video_id: id,
+              origin: 'sweeper',
+              reason: 'source_missing',
+            }),
+          ]);
+          const failed = await read(id);
+          const evidence = await letters();
+          await expect(video.retryTranscode(id, 'owner')).rejects.toMatchObject({
+            status: 400,
+          });
+          expect(await read(id)).toEqual(failed);
+          expect(await letters()).toEqual(evidence);
+          expect(evidence[0].resolved_at).toBeNull();
+          expect(redis.rpush).not.toHaveBeenCalled();
+          expect(await queued()).toEqual([]);
+        },
+      );
+
+      it('recovers caches and locks after six socket failures without replaying offline commands', async () => {
+        // Only the test adapter sees these failures. Never interrupt the shared server.
+        const endpoint = new URL(process.env.JOB_LIFECYCLE_REDIS_URL!);
+        let connections = 0;
+        const proxy = createServer((socket) => {
+          if (++connections <= 6) return socket.destroy();
+          const upstream = createConnection(
+            Number(endpoint.port || 6379),
+            endpoint.hostname.replace(/^\[|\]$/g, ''),
+          );
+          upstream.on('error', () => socket.destroy());
+          socket.on('error', () => upstream.destroy());
+          socket.on('close', () => upstream.destroy());
+          socket.pipe(upstream).pipe(socket);
+        });
+        proxy.listen(0, '127.0.0.1');
+        await once(proxy, 'listening');
+        const port = (proxy.address() as AddressInfo).port;
+        const service = new RedisService(
+          new ConfigService({
+            redis: {
+              host: '127.0.0.1',
+              port,
+              password: decodeURIComponent(endpoint.password),
+            },
+          }),
+        );
+        const key = namespace + ':cache';
+        try {
+          service.onModuleInit();
+          const connection = (service as unknown as { client: Redis }).client;
+          expect(connection.options).toMatchObject({
+            enableOfflineQueue: false,
+            maxRetriesPerRequest: 0,
+            autoResendUnfulfilledCommands: false,
+          });
+          const strategy = connection.options.retryStrategy!;
+          const retries: number[] = [];
+          // Exercise the production strategy for every real reconnect. Only shorten the timer.
+          connection.options.retryStrategy = (attempt) => {
+            retries.push(attempt);
+            const wait = strategy(attempt);
+            return typeof wait === 'number' ? 15 : wait;
+          };
+          expect(await service.set(key, 'stale', 30)).toBe(false);
+          for (let n = 0; n < 200 && !service.isHealthy(); n++) await delay(20);
+          expect(retries).toContain(6);
+          expect(await service.ping()).toBe(true);
+          expect(await service.get(key)).toBeNull();
+          expect(await service.set(key, 'fresh', 30)).toBe(true);
+          expect(await service.get(key)).toBe('fresh');
+          expect(await service.del(key)).toBe(true);
+          expect(await service.setnxWithExpiry(key, 'token', 30)).toBe(true);
+          expect(await service.releaseLock(key, 'token')).toBe(true);
+          const cap = strategy(100);
+          expect(cap).toBeGreaterThanOrEqual(15000);
+          expect(cap).toBeLessThanOrEqual(30000);
+          await service.onApplicationShutdown();
+          expect(strategy(7)).toBeNull();
+          expect(service.isHealthy()).toBe(false);
+        } finally {
+          await service.onApplicationShutdown();
+          proxy.close();
+        }
+      });
+    });
+
     it('keeps an interrupted move until the database recovers, then acknowledges a lost push response without duplicating', async () => {
       const id = await reserve();
       const item = JSON.stringify(payload(id));
@@ -869,6 +2272,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       expect(downloadObjectToFile).toHaveBeenCalledWith(
         'raw.mp4',
         expect.any(String),
+        true,
       );
       expect(selectRenditions).toHaveBeenCalledWith({}, ['720p']);
       expect(await read(id)).toMatchObject({ status: 'failed' });

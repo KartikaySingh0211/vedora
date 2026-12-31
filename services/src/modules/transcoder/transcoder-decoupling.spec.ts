@@ -166,6 +166,48 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
     jest.clearAllMocks();
   });
 
+  describe('Phase 1.2 C retry scheduling', () => {
+    it('stays off by default, for invalid settings and on API instances', async () => {
+      const scan = jest
+        .spyOn(transcoderService, 'dispatchDueRetries')
+        .mockResolvedValue([]);
+      process.env.APP_ROLE = 'worker';
+      delete process.env.TRANSCODE_RETRY_ENABLED;
+      await transcoderProcessor.handleRetryScheduling();
+      process.env.TRANSCODE_RETRY_ENABLED = '1';
+      await transcoderProcessor.handleRetryScheduling();
+      process.env.TRANSCODE_RETRY_ENABLED = 'true';
+      process.env.APP_ROLE = 'api';
+      await transcoderProcessor.handleRetryScheduling();
+      expect(scan).not.toHaveBeenCalled();
+    });
+
+    it.each(['worker', 'monolith'])(
+      'serializes %s scans and releases the guard after a failure',
+      async (role) => {
+        process.env.APP_ROLE = role;
+        process.env.TRANSCODE_RETRY_ENABLED = 'true';
+        let rejectScan!: (error: Error) => void;
+        const scan = jest
+          .spyOn(transcoderService, 'dispatchDueRetries')
+          .mockImplementationOnce(
+            () =>
+              new Promise((_, reject) => {
+                rejectScan = reject;
+              }),
+          )
+          .mockResolvedValue([]);
+        const first = transcoderProcessor.handleRetryScheduling();
+        await transcoderProcessor.handleRetryScheduling();
+        expect(scan).toHaveBeenCalledTimes(1);
+        rejectScan(new Error('database unavailable'));
+        await first;
+        await transcoderProcessor.handleRetryScheduling();
+        expect(scan).toHaveBeenCalledTimes(2);
+      },
+    );
+  });
+
   describe('1. APP_ROLE Role Isolation', () => {
     it('should skip queue polling and sweeper when APP_ROLE=api', async () => {
       process.env.APP_ROLE = 'api';
@@ -731,12 +773,10 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
         }),
       ).rejects.toThrow('Database fencing prevented commit');
 
-      // Database should NOT have committed ready
-      expect(mockDb.set).toHaveBeenCalledWith(
-        expect.objectContaining({
-          status: 'failed',
-        }),
-      );
+      // The rejected ready CAS must not be followed by a stale failure write.
+      expect(mockDb.update).toHaveBeenCalledTimes(2);
+      expect(mockDb.set).toHaveBeenNthCalledWith(2, expect.objectContaining({ status: 'ready' }));
+      expect(mockDb.set).not.toHaveBeenCalledWith(expect.objectContaining({ status: 'failed' }));
     });
   });
 
@@ -1013,7 +1053,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           status: 'failed',
           active_job_id: null,
           heartbeat_lease: null,
-          last_error: 'Worker B encounters genuine error',
+          last_error: 'Unknown execution failure [redacted]',
         }),
       );
     });
@@ -1029,7 +1069,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           status: 'failed',
           active_job_id: null,
           heartbeat_lease: null,
-          last_error: 'Real transcode error',
+          last_error: 'Unknown execution failure [redacted]',
         }),
       );
     });
@@ -1094,7 +1134,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       const res = await transcoderService.handleWebhook(sig, rawPayload, payloadObj as any);
 
       expect(res.success).toBe(false);
-      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'FFmpeg segfault in cloud worker', 2);
+      expect(res.message).toBe('Transcoding failure registered');
+      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'external failure', 2);
     });
 
     it('should reject webhook when attempt is missing from payload', async () => {

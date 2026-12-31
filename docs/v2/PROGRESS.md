@@ -1,8 +1,62 @@
 # Vedora V2 progress
 
-Goal 1.1 Phases A through C are complete. Phase D is authorized through publication and awaits acceptance. Merge requires separate approval. The other 15 goals are PENDING.
+Goal 1.1 is complete. [Goal 1.2](plans/goal-1.2.md) is in progress. Phases A through D are accepted. Phase E is authorized through publication only. The other 14 goals are pending.
 
 ## Execution history
+
+### Goal 1.2 Phase E
+
+2026-12-30 to 2026-12-31 - A01 created `phase/v2-1.2-e-lifecycle-verification` in `vedora-worktrees/v2-1.2-e-lifecycle-verification` from [aa1d7cf](https://github.com/KartikaySingh0211/vedora/commit/aa1d7cf4a762ba4651fe5024793c40708db7b2f5) on `feat/v2-1.2-retry-dlq`. The owner approved execution through commit, push and CI verification. Acceptance, merge, deployment and activation remain pending.
+
+A03 added [the lifecycle CI job](../decisions/ADR-021-lifecycle-ci.md). A04 wrote nine tests in the detached `e12-checks/tests` worktree. A01 integrated them and verified the coverage assertions against the actual report. A04 passed 128 focused and 60 integration cases with zero skips. A05 passed independent review. A06 updated the [rollout checks](transcode-dlq-runbook.md#rollout-checks). See [R08 evidence](../bug-fixes/BUG-026-lifecycle-ci.md) and the [engineering log](../ENGINEERING_LOG.md#goal-12-phase-e).
+
+Final regression passed with 362 backend tests in 23 suites, 60 PostgreSQL integration cases including 41 Redis cases, and 11 SDK tests. The 128 focused cases are included in the backend total. No cases were skipped. The workflow checker accepted the final integration report. Backend, SDK, dashboard and landing builds passed, as did landing lint. OpenAPI content matched the baseline.
+
+### Goal 1.2 Phase D
+
+**Accepted and integrated.** With owner approval, A01 squash merged [PR #11](https://github.com/KartikaySingh0211/vedora/pull/11) after [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52793099674) on [e81f56a](https://github.com/KartikaySingh0211/vedora/commit/e81f56a4f29a98ad448d73c6a331218fc21d8789) and [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52793611786) passed. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52794048488) passed all four jobs on [aa1d7cf](https://github.com/KartikaySingh0211/vedora/commit/aa1d7cf4a762ba4651fe5024793c40708db7b2f5). A01 verified identical trees, retained both test drafts, synchronized the goal and removed the D worktrees and phase refs with approval.
+
+2026-12-30 - A01 created `phase/v2-1.2-d-dlq-operations` in `vedora-worktrees/v2-1.2-d-dlq-operations` from [3f913b9](https://github.com/KartikaySingh0211/vedora/commit/3f913b9b46cf5b9d0837f1db5b7892377c0358b9) on `feat/v2-1.2-retry-dlq`. Owner approval covers D through commit, push and CI only. Acceptance, merge, activation and Phase E are pending.
+
+A02 implemented [quarantine and retention](../decisions/ADR-020-dlq-operations.md). A04 wrote the two specs in `d12-checks/tests` before A01 integrated them. A05 identified the adapter leak. After [corrections](../bug-fixes/BUG-025-dlq-operations.md), A04 passed 128 focused tests and 51 integration cases without skips. A05 passed re-review. A06 documented the [operator workflow](transcode-dlq-runbook.md) and A01 validated all five queries. See the [engineering log](../ENGINEERING_LOG.md#goal-12-phase-d).
+
+Final regression passed with 362 backend tests in 23 suites, 51 PostgreSQL integration cases including 32 Redis cases, and 11 SDK tests. No tests were skipped. The focused suite is included in the backend total. Backend, SDK, dashboard and landing builds passed, as did landing lint. Generated OpenAPI content matched the baseline.
+
+### Goal 1.2 Phase C
+
+**Accepted and integrated.** After [push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52788405245) on [3d54938](https://github.com/KartikaySingh0211/vedora/commit/3d549387ee509baed4d592756134c1a90219eb5b) and [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52788942564), A01 squash merged [PR #10](https://github.com/KartikaySingh0211/vedora/pull/10) into Goal 1.2 at [3f913b9](https://github.com/KartikaySingh0211/vedora/commit/3f913b9b46cf5b9d0837f1db5b7892377c0358b9) with owner approval. [Post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52789360766) passed all four jobs. Approved cleanup verified identical trees, preserved four detached test drafts, synchronized the goal and removed both C worktrees and phase refs.
+
+2026-12-30 - A01 created `phase/v2-1.2-c-retry-scheduling` in `vedora-worktrees/v2-1.2-c-retry-scheduling` from the verified [Goal 1.2 tip](https://github.com/KartikaySingh0211/vedora/commit/32d486950b2d62c8cf62f147a05aa6b8d2fc264a). The owner authorized the Phase C worktree, implementation, gates, commit, push and CI. Acceptance, merge, deployment and Phase D remain pending.
+
+A02 implemented [guarded scheduling](../decisions/ADR-019-retry-scheduling.md). A04 prepared four specs in the detached `c12-checks/tests` worktree. A01 integrated them before testing. A05 identified an owner retry defect and A04 reproduced a whitespace mismatch. After A02 corrected [12C-Q1 and 12C-Q2](../bug-fixes/BUG-024-retry-scheduling.md), A04 passed 126 focused and 43 integration tests without skips. A05 passed independent review. A06 synchronized documentation. See the [engineering log](../ENGINEERING_LOG.md#goal-12-phase-c). Scheduling remains disabled by default.
+
+Final local regression passed with 360 backend tests in 23 suites, 43 PostgreSQL integration cases including 24 Redis cases, and 11 SDK tests. No cases were skipped. The focused tests are included in the backend total. Backend, SDK, dashboard and landing builds passed, as did landing lint. Generated OpenAPI content was unchanged. GitHub Actions and acceptance are tracked separately.
+
+### Goal 1.2 Phase B
+
+**Accepted and integrated.** The owner approved [PR #9](https://github.com/KartikaySingh0211/vedora/pull/9), the squash merge and subsequent cleanup. [Phase push](https://github.com/KartikaySingh0211/vedora/actions/runs/52735491864) at [0edec83](https://github.com/KartikaySingh0211/vedora/commit/0edec8310ee316f91be0dc0ad218f5987e343288), [PR checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52736399965) and [post-merge push](https://github.com/KartikaySingh0211/vedora/actions/runs/52736718758) at [32d4869](https://github.com/KartikaySingh0211/vedora/commit/32d486950b2d62c8cf62f147a05aa6b8d2fc264a) each passed backend, SDK, dashboard and landing jobs. A01 verified equal trees, synchronized the goal and removed the Phase B worktree and local and remote phase branches. Existing backups and primary planning edits were preserved.
+
+2026-12-30 - A01 assembled the Phase B changes on `phase/v2-1.2-b-retry-storage` in `vedora-worktrees/v2-1.2-b-retry-storage` from `feat/v2-1.2-retry-dlq` at [c8a2e16](https://github.com/KartikaySingh0211/vedora/commit/c8a2e1606a30421c33c8e8be430f43b7cea57565). Owner approval covers implementation, checks, commit, push and CI. Merge and Phase C require separate approval.
+
+A02 added [storage only](../decisions/ADR-018-retry-storage.md) and corrected [12B-Q1](../bug-fixes/BUG-023-retry-storage.md). A04 passed 180 focused and 29 integrated tests. A05 passed independent review. A06 updated the guides and [engineering log](../ENGINEERING_LOG.md#goal-12-phase-b). Scheduling and terminal evidence writes remain inactive.
+
+### Goal 1.2 Phase A
+
+2026-12-29 - The owner approved [revision 1](plans/goal-1.2.md), including implementation and publication of A only. A01 created `feat/v2-1.2-retry-dlq` at [1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea) and `phase/v2-1.2-a-failure-policy` in `vedora-worktrees/v2-1.2-a-failure-policy`. The worktree includes the earlier audit and Goal 1.1 completion records.
+
+A02 implemented classification and bounded diagnostics. A04 verified 180 focused and 230 transcoder tests with overlap. A05 passed the integrated review including storage fallback. A06 reconciled the [incident](../bug-fixes/BUG-022-transcode-failure-policy.md), [decision](../decisions/ADR-017-transcode-failure-policy.md) and affected guides. A01 records [final evidence](../ENGINEERING_LOG.md#goal-12-phase-a). No merge or Phase B authorization.
+
+The owner subsequently accepted A and approved the squash merge in [PR #8](https://github.com/KartikaySingh0211/vedora/pull/8) from [cd87e00](https://github.com/KartikaySingh0211/vedora/commit/cd87e00ef16349e0672fbe753b68d733dcf7cfd1) to [c8a2e16](https://github.com/KartikaySingh0211/vedora/commit/c8a2e1606a30421c33c8e8be430f43b7cea57565). Backend, SDK, dashboard and landing passed on [push](https://github.com/KartikaySingh0211/vedora/actions/runs/52536675395), [PR](https://github.com/KartikaySingh0211/vedora/actions/runs/52537475153) and [integration](https://github.com/KartikaySingh0211/vedora/actions/runs/52537919759). Approved cleanup verified equal trees, synchronized the goal and removed the phase refs and worktree. Original planning files remain in the primary checkout.
+
+### 2026-12-29 - Goal 1.2 audit
+
+Planning only. The [finding register and proposed phases](plans/goal-1.2.md) cover R01 through R08. Focused baseline passed 121 tests. No implementation or Git publication authorized.
+
+### Goal 1.1 completion
+
+2026-12-29 - Owner accepted all four phases. Phase D passed [push](https://github.com/KartikaySingh0211/vedora/actions/runs/52483908966), [PR #6](https://github.com/KartikaySingh0211/vedora/pull/6) [checks](https://github.com/KartikaySingh0211/vedora/actions/runs/52484652962) and [post-merge CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52484996150). The 1d14f1a and 84cf5aa trees matched before cleanup. Local files and backups were preserved.
+
+[PR #7](https://github.com/KartikaySingh0211/vedora/pull/7) merged 84cf5aa into develop/v2 at 31155b8 using [merge commit 1b569bf](https://github.com/KartikaySingh0211/vedora/commit/1b569bf798337edcaa6b0e35d9054d8ca07992ea). Backend, SDK, dashboard and landing passed on the [PR](https://github.com/KartikaySingh0211/vedora/actions/runs/52486529909) and [integration](https://github.com/KartikaySingh0211/vedora/actions/runs/52486852546). Verified both parents and identical contents, synchronized develop/v2 and removed the temporary branches and worktrees. Main and the V1 tag were preserved. No deployment. Migration 0007 still requires [cutover checks](../decisions/ADR-014-job-cycle.md#rollout). Earlier entries retain their historical approval state.
 
 ### 2026-12-29 - Goal 1.1 Phase D
 

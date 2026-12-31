@@ -124,6 +124,8 @@ Defined in [`services/src/modules/playlist/dto/`](services/src/modules/playlist/
 
 ## 5. Video Ingestion & Catalog Models
 
+[Retry storage](../decisions/ADR-018-retry-storage.md) is internal. Video responses expose no retry deadline, dead-letter history or quarantine digest. [Guarded scheduling](../decisions/ADR-019-retry-scheduling.md) reuses the uploaded state while waiting. [Quarantine and retention](../decisions/ADR-020-dlq-operations.md) use internal tables only. Malformed deliveries have no attributed video or replay payload.
+
 Defined in [`services/src/modules/videos/dto/`](services/src/modules/videos/dto/).
 
 ### `CreateVideoInitDto`
@@ -208,7 +210,7 @@ Signed payload posted to `POST /api/v1/transcoder/webhook`.
 | `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
 | `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. The [lease guard](../decisions/ADR-015-lease-ownership.md) also applies. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
-| `errorMessage` | `string` | No | Failure details if status is `'failed'` |
+| `errorMessage` | `string` | No | Optional diagnostic for `'failed'`. The service stores a [fixed summary](../decisions/ADR-017-transcode-failure-policy.md) and ignores retry hints in the text. |
 
 ---
 

@@ -1,7 +1,7 @@
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
-import { UnauthorizedException } from '@nestjs/common';
+import { Logger, UnauthorizedException } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -10,7 +10,7 @@ import { TranscoderService, RENDITION_LADDER } from './transcoder.service';
 import { FfmpegService } from './ffmpeg.service';
 import { DRIZZLE_DB } from '../../database/database.module';
 import { RedisService } from '../../infra/redis/redis.service';
-import { StorageService } from '../../infra/storage/storage.service';
+import { StorageService, StorageTransferError } from '../../infra/storage/storage.service';
 
 describe('TranscoderService', () => {
   let service: TranscoderService;
@@ -262,6 +262,63 @@ describe('TranscoderService', () => {
     });
   });
 
+  describe('Failure handling before scheduling is activated', () => {
+    const delivery = JSON.stringify({
+      videoId: 'vid-123',
+      attempt: 1,
+      jobId: 'vdr_job_vid-123_1',
+      storageKey: 'raw.mp4',
+      resolutions: ['720p'],
+    });
+
+    afterEach(() => jest.restoreAllMocks());
+
+    it('records a bounded terminal summary without enqueuing a transient retry', async () => {
+      mockRedisService.rpoplpush.mockResolvedValueOnce(delivery);
+      mockStorageService.downloadObjectToFile.mockRejectedValueOnce(
+        new StorageTransferError('timeout'),
+      );
+      await service.processNextJob();
+      expect(mockDb.set).toHaveBeenCalledTimes(2);
+      expect(mockDb.set.mock.calls[1][0]).toMatchObject({
+        status: 'failed',
+        last_error: 'Storage request timed out',
+        active_job_id: null,
+        heartbeat_lease: null,
+      });
+      expect(mockDb.set.mock.calls[1][0]).not.toHaveProperty('attempt');
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+      expect(mockRedisService.lrem).toHaveBeenCalledTimes(1);
+    });
+
+    it('never logs ownership tokens or raw transfer errors and retains the delivery on lock loss', async () => {
+      const warn = jest.spyOn(Logger.prototype, 'warn').mockImplementation(() => undefined);
+      const errors = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => undefined);
+      mockRedisService.rpoplpush.mockResolvedValueOnce(delivery);
+      mockRedisService.get.mockResolvedValueOnce('different-holder');
+      mockStorageService.downloadObjectToFile.mockRejectedValueOnce(new Error('private-marker'));
+      await service.processNextJob();
+      const diagnostics = JSON.stringify([warn.mock.calls, errors.mock.calls]);
+      expect(diagnostics).not.toContain('private-marker');
+      expect(diagnostics).not.toContain('different-holder');
+      expect(diagnostics).not.toContain(mockRedisService.setnxWithExpiry.mock.calls[0][1]);
+      expect(mockDb.set).toHaveBeenCalledTimes(1);
+      expect(mockRedisService.lrem).not.toHaveBeenCalled();
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+    });
+
+    it('retains an uncertain ready write without attempting a failure write', async () => {
+      mockRedisService.rpoplpush.mockResolvedValueOnce(delivery);
+      mockDb.returning.mockResolvedValueOnce([{ id: 'vid-123', storageKey: 'raw.mp4', resolutions: ['720p'], duration: 10 }])
+        .mockRejectedValueOnce(new Error('database unavailable'));
+      await service.processNextJob();
+      expect(mockDb.set).toHaveBeenCalledTimes(2);
+      expect(mockDb.set.mock.calls[1][0].status).toBe('ready');
+      expect(mockRedisService.lrem).not.toHaveBeenCalled();
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+    });
+  });
+
   describe('Webhook Verification & Handling', () => {
     const videoId = '00000000-0000-0000-0000-000000000001';
     const payloadDto = {
@@ -281,6 +338,18 @@ describe('TranscoderService', () => {
         .update(payload)
         .digest('hex');
     }
+
+    it('keeps signed failures terminal and excludes untrusted callback diagnostics', async () => {
+      const dto = { ...payloadDto, status: 'failed' as const, errorMessage: 'ETIMEDOUT private-marker' };
+      const raw = JSON.stringify(dto);
+      await expect(service.handleWebhook(createValidSignature(raw), raw, dto)).resolves.toEqual({
+        success: false, message: 'Transcoding failure registered',
+      });
+      expect(mockDb.set).toHaveBeenCalledWith(expect.objectContaining({
+        status: 'failed', last_error: 'external failure',
+      }));
+      expect(mockRedisService.rpush).not.toHaveBeenCalled();
+    });
 
     it('should reject webhooks with missing or invalid signature', async () => {
       await expect(
