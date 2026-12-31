@@ -1750,6 +1750,22 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.3 Phase A
+
+2026-12-31 — [C01 and C09](v2/plans/goal-1.3.md#finding-register) require evidence that can survive provider uncertainty and deletion. A02 added five tables in `services/src/database/schema.ts`, generated `services/drizzle/0009_upload_artifacts.sql`, `meta/0009_snapshot.json` and `meta/_journal.json`, and introduced `upload-session.store.ts` and `artifact.store.ts`. [ADR-022](decisions/ADR-022-durable-evidence.md) explains the decision to retain evidence without backfilling legacy rows. No application wiring, SDK, HTTP, OpenAPI or provider changes.
+
+A05 identified [13A-Q1](bug-fixes/BUG-027-claim-clock.md). A04 extended `services/test/job-lifecycle.e2e-spec.ts` and A01 reproduced both shortened leases. A02 now locks before sampling the clock. Production TypeScript and Drizzle checks passed. Repeat generation showed no drift and A01 confirmed that all existing snapshot tables were unchanged. A04 passed 128 focused cases and 68 integrated cases without skips, including eight new storage tests. A05 passed re-review. The ten known A-T1 test-inclusive type diagnostics remain unchanged.
+
+A03 updated `.github/workflows/ci.yml` and rejected 14 negative reports. A01 validated the checker against the corrected run. See [progress](v2/PROGRESS.md#goal-13-phase-a) for branch ownership and approval scope.
+
+13A-T1 — The first final integration run passed 67 of 68 cases. The existing quarantine setup hook exceeded 20 seconds during migration or Redis connection. PostgreSQL logs show a gap from 18:15:41 to 18:20:49 IST. The cause is unconfirmed. A01 verified authenticated database and Redis responses. A04 repeated the full suite twice without changing tests, configuration or timeouts. Both runs passed 68 of 68 with zero skips. The initial report and both reruns are retained in local a13-checks. A04 should investigate any recurrence with separate timing for both setup steps.
+
+Final local regression passed with 362 backend tests across 23 suites, 68 PostgreSQL integration cases and 11 SDK tests. No cases were skipped. The 128 focused tests are included in the backend total. The CI checker accepted the final report. Backend, SDK, dashboard and landing builds passed, as did landing lint. OpenAPI content matched the baseline.
+
+## Goal 1.3 audit and design proposal
+
+2026-12-31 — The [completed baseline](v2/PROGRESS.md#goal-13-audit) protects database ownership but a provider write can outlive its lease or transaction. A01 reviewed queue recovery alongside independent storage and accounting audits. [C01–C11 and the alternatives](v2/plans/goal-1.3.md) explain why the proposal pairs durable upload sessions with immutable outputs and a guarded publication pointer. The proposed phases include failure injection and actual process termination in isolated tests. Only planning documents changed for 1.3. No migration, provider operation or implementation was attempted.
+
 ## Goal 1.2 completion
 
 2026-12-31 — [Integration and cleanup evidence](v2/PROGRESS.md#goal-12-completion) records PRs #12 and #13, five successful post-merge jobs and preservation of all phase milestones. Activation remains gated by the [operator runbook](v2/transcode-dlq-runbook.md).

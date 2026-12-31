@@ -1,8 +1,24 @@
 # Vedora V2 progress
 
-Goals 1.1 and [1.2](plans/goal-1.2.md) are complete. The other 14 goals are pending.
+Goals 1.1 and [1.2](plans/goal-1.2.md) are complete. [Goal 1.3](plans/goal-1.3.md) is in progress. Phase A is authorized through publication only. The other 13 goals are pending.
 
 ## Execution history
+
+### Goal 1.3 Phase A
+
+2026-12-31 — The owner approved revision 1 and Phase A through commit, push and CI. A01 created `feat/v2-1.3-crash-recovery` from [5527e9f](https://github.com/KartikaySingh0211/vedora/commit/5527e9f2afd12ee46ed0197c7a0650c8c3f9220f). [Goal baseline CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52933313767) passed all five jobs. The phase branch `phase/v2-1.3-a-durable-evidence` began at the same commit in `vedora-worktrees/v2-1.3-a-durable-evidence`. Acceptance, merge, deployment and Phase B remain pending.
+
+A02 owned [schema and stores](../decisions/ADR-022-durable-evidence.md). A04 wrote lifecycle cases in `a13-checks/tests` and A03 extended CI in `a13-checks/ci`. A01 integrated both. A05 found [13A-Q1](../bug-fixes/BUG-027-claim-clock.md). A04 covered both waits and A01 reproduced both failures. After A02 corrected the stores, A04 passed 128 focused and 68 integration tests without skips. A05 passed re-review. A06 updated the [engineering log](../ENGINEERING_LOG.md#goal-13-phase-a) and guides. No application path writes the new records yet.
+
+13A-T1 — The first final integration run passed 67 of 68 cases. The existing quarantine setup hook exceeded 20 seconds during migration or Redis connection. PostgreSQL logs show a gap from 18:15:41 to 18:20:49 IST. The cause is unconfirmed. A01 verified authenticated database and Redis responses. A04 repeated the full suite twice without changing tests, configuration or timeouts. Both runs passed 68 of 68 with zero skips. The initial report and both reruns are retained in local a13-checks. A04 should investigate any recurrence with separate timing for both setup steps.
+
+Final local regression passed with 362 backend tests across 23 suites, 68 PostgreSQL integration cases and 11 SDK tests. No cases were skipped. The 128 focused tests are included in the backend total. The CI checker accepted the final report. Backend, SDK, dashboard and landing builds passed, as did landing lint. OpenAPI content matched the baseline.
+
+### Goal 1.3 audit
+
+2026-12-31 — A01 and two independent reviewers examined the upload, recovery, publication, playback, accounting and deletion paths. The [finding register](plans/goal-1.3.md#finding-register) maps C01–C11 to six proposed phases. No runtime changes or activation. At audit time, design and Phase A approval were pending.
+
+Goal 1.2 completion documentation was published at [5527e9f](https://github.com/KartikaySingh0211/vedora/commit/5527e9f2afd12ee46ed0197c7a0650c8c3f9220f). [Push CI](https://github.com/KartikaySingh0211/vedora/actions/runs/52932666965) passed backend, lifecycle, SDK, dashboard and landing jobs.
 
 ### Goal 1.2 completion
 

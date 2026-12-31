@@ -1,6 +1,6 @@
 # ADR-021 - Require lifecycle evidence in CI
 
-2026-12-31 · [Goal 1.2 E](../v2/plans/goal-1.2.md) · Verified locally, acceptance pending. [BUG-026](../bug-fixes/BUG-026-lifecycle-ci.md) tracks R08.
+2026-12-31 · [Goal 1.2 E](../v2/plans/goal-1.2.md) · [Integrated](../v2/PROGRESS.md#goal-12-completion). [BUG-026](../bug-fixes/BUG-026-lifecycle-ci.md) tracks R08.
 
 ## Context
 
@@ -10,7 +10,7 @@ An ordinary backend build can pass without exercising PostgreSQL row locks, Redi
 
 Add an independent [workflow job](../../.github/workflows/ci.yml) for the [lifecycle suite](../../services/test/job-lifecycle.e2e-spec.ts). Keep the four existing jobs and branch filters. Run Node 20 on Ubuntu with health-checked PostgreSQL 16 and Redis 7 containers bound to loopback. Limit the job to 15 minutes and read-only repository content. The job supplies temporary test endpoints only to Jest and needs no deployment credentials.
 
-Run the suite serially. In the next step, validate the Jest JSON report from runner temporary storage. Require one complete suite, 60 passed cases, 41 in the Redis group and nine in its Phase E subgroup. Reject interruptions, skips, TODOs, runtime errors, failed cases and inconsistent counts. A successful test command alone cannot establish coverage. Changes to suite names or coverage require a corresponding review of the workflow assertions.
+Run the suite serially. In the next step, validate the Jest JSON report from runner temporary storage. The initial gate required 60 passed cases. With [Goal 1.3 A](ADR-022-durable-evidence.md), require one complete suite, 68 passes, 41 in the Redis group, nine in its Goal 1.2 Phase E subgroup and eight Goal 1.3 A cases outside Redis. Reject interruptions, skips, TODOs, runtime errors, failed cases and inconsistent counts. A successful test command alone cannot establish coverage. Changes to suite names or coverage require a corresponding review of the workflow assertions.
 
 ## Consequences
 

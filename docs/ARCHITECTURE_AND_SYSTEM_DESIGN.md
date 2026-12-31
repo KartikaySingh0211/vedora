@@ -429,6 +429,22 @@ flowchart TD
 
 This diagram shows the enabled path. With the default setting, the worker retains existing failure and expiry behavior. Paused deadlines remain protected. Owner retry checks the source before resolving evidence in both modes. See [ADR-019](decisions/ADR-019-retry-scheduling.md) and [BUG-024](bug-fixes/BUG-024-retry-scheduling.md) for admission, reconnects and rollback. [ADR-017](decisions/ADR-017-transcode-failure-policy.md) and [BUG-022](bug-fixes/BUG-022-transcode-failure-policy.md) explain the original classification.
 
+### Goal 1.3 A — Durable evidence
+
+[ADR-022](decisions/ADR-022-durable-evidence.md) defines five additive tables in migration 0009. This diagram describes storage relationships only. Existing workers, upload routes and deletion handlers do not yet write these records.
+
+```mermaid
+flowchart LR
+    V[Video] -->|Matching owner and size| U[Upload session]
+    V -->|Matching attempt| G[Artifact generations]
+    G -->|Generation foreign key| O[Inventory objects]
+    V -->|Delete cascades| M[Counted membership]
+    P[Playlist] -->|Delete cascades| M
+    K[Backend, bucket and key] -->|One open intent| C[Cleanup intents]
+```
+
+The session, generation and intent keep the video ID after deletion. The inventory remains attached to its generation. Only one generation can be marked published per video. Publication, counting and object removal each require a later guarded caller. [BUG-027](bug-fixes/BUG-027-claim-clock.md) explains why both upload and cleanup leases start after row-lock acquisition.
+
 **Lifecycle verification**. [ADR-021](decisions/ADR-021-lifecycle-ci.md) isolates the test path from deployed queues. [BUG-026](bug-fixes/BUG-026-lifecycle-ci.md) ties R08 to the report assertions. A passing job supplies verification evidence. [Activation](v2/transcode-dlq-runbook.md#rollout-checks) requires separate approval.
 
 ```mermaid

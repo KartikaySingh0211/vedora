@@ -1,3 +1,15 @@
+import {
+  claimUpload,
+  closeUpload,
+  recordMembership,
+  reserveUpload,
+} from '../src/modules/videos/upload-session.store';
+import {
+  claimCleanup,
+  completeCleanup,
+  enqueueCleanup,
+  stageGeneration,
+} from '../src/modules/transcoder/artifact.store';
 import { Logger } from '@nestjs/common';
 import { TranscoderProcessor } from '../src/modules/transcoder/transcoder.processor';
 import {
@@ -110,7 +122,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 8) {
+  async function migrateThrough(last = 9) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -155,6 +167,384 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       uploadId: 'multipart',
     });
 
+  describe('Goal 1.3 A', () => {
+    const db = () => drizzle(pool, { schema });
+    const tables = [
+      'upload_sessions',
+      'playlist_memberships',
+      'artifact_generations',
+      'artifact_objects',
+      'cleanup_intents',
+    ] as const;
+    const rows = async (table: (typeof tables)[number]) =>
+      (await pool.query('SELECT * FROM ' + table)).rows;
+    const expectEmpty = async () => {
+      for (const table of tables) expect(await rows(table)).toEqual([]);
+    };
+    // Each fixture has one claimable row. Hold its lock without changing
+    // its version so an UPDATE cannot rely on a concurrent row rewrite.
+    async function blockedReclaim(
+      table: 'upload_sessions' | 'cleanup_intents',
+      claim: (version: number) => Promise<number | null>,
+    ) {
+      const lock = await pool.connect();
+      try {
+        await lock.query('BEGIN');
+        await lock.query('SELECT 1 FROM ' + table + ' FOR UPDATE');
+        const pending = claim(1);
+        let blocked = false;
+        for (let i = 0; i < 200 && !blocked; i++) {
+          const check = await lock.query(
+            'SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pg_backend_pid()=ANY(pg_blocking_pids(pid))) AS blocked',
+          );
+          blocked = check.rows[0].blocked;
+          if (!blocked) await delay(10);
+        }
+        const release = await lock.query('SELECT clock_timestamp()::text AS t');
+        await lock.query('COMMIT');
+        expect(await pending).toBe(2);
+        expect(blocked).toBe(true);
+        const lease = await lock.query(
+          "SELECT lease_until >= $1::timestamptz + interval '60 seconds' AS full FROM " +
+            table,
+          [release.rows[0].t],
+        );
+        expect(lease.rows).toEqual([{ full: true }]);
+      } finally {
+        await lock.query('ROLLBACK');
+        lock.release();
+      }
+    }
+
+    const session = (video_id: string) => ({
+      video_id,
+      user_id: 'owner',
+      key_digest: 'a'.repeat(64),
+      fingerprint: 'b'.repeat(64),
+      backend: 'local' as const,
+      bucket: 'bucket',
+      object_key: 'raw/' + video_id,
+      expected_size: 100n,
+    });
+    const cleanup = (video_id: string) => ({
+      video_id,
+      backend: 'local' as const,
+      bucket: 'bucket',
+      object_key: 'raw/' + video_id,
+    });
+    const generation = (video_id: string) => ({
+      video_id,
+      attempt: 1,
+      backend: 'local' as const,
+      bucket: 'bucket',
+    });
+    const inventory = ['master.m3u8', '720p/index.m3u8', '720p/0.ts'].map(
+      (relative_path) => ({
+        relative_path,
+        sha256: 'c'.repeat(64),
+        size: 20n,
+      }),
+    );
+    const playlist = async () =>
+      (
+        await pool.query(
+          "INSERT INTO playlist(user_id,name) VALUES ('owner','Test') RETURNING id",
+        )
+      ).rows[0].id as string;
+    async function activeVideo(playlistId: string | null = null) {
+      const id = await seed('uploaded', 0, playlistId);
+      await pool.query(
+        'UPDATE videos SET attempt=1, cycle_attempt=1 WHERE id=$1',
+        [id],
+      );
+      return id;
+    }
+
+    it('installs claim and publication indexes on an empty database', async () => {
+      await migrateThrough();
+      await expectEmpty();
+      const { rows: indexes } = await pool.query(
+        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname='public'",
+      );
+      const byName = Object.fromEntries(
+        indexes.map((i) => [i.indexname, i.indexdef]),
+      );
+      expect(byName.upload_sessions_owner_key_idx).toMatch(
+        /UNIQUE INDEX .*\(user_id, key_digest\) WHERE \(key_digest IS NOT NULL\)/,
+      );
+      expect(byName.upload_sessions_claim_idx).toContain(
+        '(lease_until, video_id) WHERE (closed_at IS NULL)',
+      );
+      expect(byName.artifact_generations_published_idx).toMatch(
+        /UNIQUE INDEX .*\(video_id\) WHERE \(state = 'published'/,
+      );
+      expect(byName.cleanup_intents_due_idx).toContain(
+        '(due_at, id) WHERE (completed_at IS NULL)',
+      );
+    });
+
+    it('upgrades populated 0008 twice without rewriting history or inferring receipts', async () => {
+      await migrateThrough(8);
+      await seed('uploading', 0);
+      const ready = await activeVideo(await playlist());
+      await pool.query(
+        "UPDATE videos SET status='ready', master_m3u8_key='legacy/master.m3u8' WHERE id=$1",
+        [ready],
+      );
+      const due = await activeVideo();
+      await pool.query(
+        "UPDATE videos SET attempt=2, cycle_attempt=2, retry_at=now()+interval '1 minute' WHERE id=$1",
+        [due],
+      );
+      const failed = await activeVideo();
+      await pool.query("UPDATE videos SET status='failed' WHERE id=$1", [
+        failed,
+      ]);
+      await db().transaction(async (tx) => {
+        await recordDeadLetter(tx, {
+          video_id: failed,
+          attempt: 1,
+          cycle_attempt: 1,
+          origin: 'worker',
+          reason: 'unknown',
+        });
+        await recordQuarantine(tx, 'processing', 'synthetic');
+      });
+      const snapshot = async () =>
+        (
+          await pool.query(`
+            SELECT (SELECT jsonb_agg(v ORDER BY id) FROM videos v) AS videos,
+                   (SELECT jsonb_agg(p) FROM playlist p) AS playlists,
+                   (SELECT jsonb_agg(d) FROM transcode_dead_letters d) AS letters,
+                   (SELECT jsonb_agg(q) FROM transcode_quarantine q) AS quarantine`)
+        ).rows;
+      const before = await snapshot();
+      await migrateThrough();
+      await migrateThrough();
+      expect(await snapshot()).toEqual(before);
+      await expectEmpty();
+      expect(await db().select().from(schema.videos)).toHaveLength(4);
+    });
+
+    it('deduplicates concurrent owner requests and isolates conflicting, unkeyed and foreign reservations', async () => {
+      await migrateThrough();
+      const one = session(await seed('uploading', 0));
+      const two = session(await seed('uploading', 0));
+      const reserve = (input: Parameters<typeof reserveUpload>[1]) =>
+        db().transaction((tx) => reserveUpload(tx, input));
+      expect(await reserve({ ...one, user_id: 'other' })).toBe('conflict');
+      expect(await reserve({ ...one, expected_size: 101n })).toBe('conflict');
+      expect((await Promise.all([reserve(one), reserve(two)])).sort()).toEqual([
+        'created',
+        'duplicate',
+      ]);
+      expect(await reserve({ ...two, fingerprint: 'd'.repeat(64) })).toBe(
+        'conflict',
+      );
+      expect(await rows('upload_sessions')).toHaveLength(1);
+      const foreign = session(await seed('uploading', 0));
+      await pool.query("UPDATE videos SET user_id='other' WHERE id=$1", [
+        foreign.video_id,
+      ]);
+      expect(await reserve({ ...foreign, user_id: 'other' })).toBe('created');
+      for (let i = 0; i < 2; i++) {
+        const fresh = session(await seed('uploading', 0));
+        expect(await reserve({ ...fresh, key_digest: null })).toBe('created');
+      }
+      expect(await rows('upload_sessions')).toHaveLength(4);
+    });
+
+    it('fences expired and competing upload claims and rejects malformed session evidence', async () => {
+      await migrateThrough();
+      const id = await seed('uploading', 0);
+      const claim = (version: number) =>
+        db().transaction((tx) => claimUpload(tx, id, version));
+      const close = (version: number) =>
+        db().transaction((tx) => closeUpload(tx, id, version));
+      await db().transaction((tx) => reserveUpload(tx, session(id)));
+      for (const invalid of [
+        "key_digest='plain-text'",
+        "fingerprint='invalid'",
+        "backend='unknown'",
+        'expected_size=-1',
+        'version=-1',
+      ]) {
+        await expect(
+          pool.query('UPDATE upload_sessions SET ' + invalid),
+        ).rejects.toMatchObject({ code: '23514' });
+      }
+      expect((await Promise.all([claim(0), claim(0)])).sort()).toEqual([
+        1,
+        null,
+      ]);
+      expect(await claim(1)).toBeNull();
+      await pool.query(
+        "UPDATE upload_sessions SET lease_until=now()-interval '1 second'",
+      );
+      expect(await close(1)).toBe(false);
+      await blockedReclaim('upload_sessions', claim);
+      expect(await close(1)).toBe(false);
+      expect(await close(2)).toBe(true);
+      expect(await close(2)).toBe(false);
+      expect(await claim(2)).toBeNull();
+      expect((await rows('upload_sessions'))[0].closed_at).toBeInstanceOf(Date);
+    });
+
+    it('allows only one published generation across concurrent same-attempt executions', async () => {
+      await migrateThrough();
+      const videoId = await activeVideo();
+      const stage = () =>
+        db().transaction((tx) =>
+          stageGeneration(tx, generation(videoId), inventory),
+        );
+      const ids = await Promise.all([stage(), stage()]);
+      expect(new Set(ids).size).toBe(2);
+      expect(await rows('artifact_objects')).toHaveLength(6);
+      const promotions = await Promise.allSettled(
+        ids.map((id) =>
+          pool.query(
+            "UPDATE artifact_generations SET state='published' WHERE id=$1",
+            [id],
+          ),
+        ),
+      );
+      expect(promotions.filter((r) => r.status === 'fulfilled')).toHaveLength(
+        1,
+      );
+      expect(promotions).toContainEqual(
+        expect.objectContaining({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            code: '23505',
+            constraint: 'artifact_generations_published_idx',
+          }),
+        }),
+      );
+      expect(
+        (await rows('artifact_generations')).map((g) => g.state).sort(),
+      ).toEqual(['published', 'staged']);
+      await expect(
+        pool.query('DELETE FROM artifact_generations WHERE id=$1', [ids[0]]),
+      ).rejects.toMatchObject({ code: '23503' });
+    });
+
+    it('rejects stale attempts and invalid inventories without leaving partial evidence', async () => {
+      await migrateThrough();
+      const id = await activeVideo();
+      const stage = (attempt: number, items: typeof inventory) =>
+        db().transaction((tx) =>
+          stageGeneration(tx, { ...generation(id), attempt }, items),
+        );
+      await expect(stage(2, inventory)).rejects.toThrow();
+      await expect(stage(1, inventory.slice(1))).rejects.toThrow();
+      // A duplicate in a second batch must roll back the first 1,000 objects.
+      const batch = Array.from({ length: 999 }, (_, n) => ({
+        ...inventory[2],
+        relative_path: '720p/' + n + '.ts',
+      }));
+      await expect(
+        stage(1, [inventory[0], ...batch, inventory[0]]),
+      ).rejects.toMatchObject({ cause: { code: '23505' } });
+      for (const invalid of [
+        { relative_path: '../outside' },
+        { size: 0n },
+        { sha256: 'invalid' },
+      ]) {
+        await expect(
+          stage(1, [inventory[0], { ...inventory[1], ...invalid }]),
+        ).rejects.toThrow();
+      }
+      await expectEmpty();
+      await expect(
+        db().transaction(async (tx) => {
+          await stageGeneration(tx, generation(id), inventory);
+          await enqueueCleanup(tx, cleanup(id));
+          throw new Error('rollback evidence');
+        }),
+      ).rejects.toThrow('rollback evidence');
+      await expectEmpty();
+    });
+
+    it('keeps durable evidence after video deletion while membership follows the video', async () => {
+      await migrateThrough();
+      const list = await playlist();
+      const id = await seed('uploading', 0, list);
+      await db().transaction((tx) => reserveUpload(tx, session(id)));
+      await pool.query(
+        "UPDATE videos SET status='uploaded', attempt=1, cycle_attempt=1 WHERE id=$1",
+        [id],
+      );
+      const count = (playlistId: string) =>
+        db().transaction((tx) => recordMembership(tx, id, playlistId));
+      expect(await count(await playlist())).toBe(false);
+      expect((await Promise.all([count(list), count(list)])).sort()).toEqual([
+        false,
+        true,
+      ]);
+      expect(await rows('playlist_memberships')).toEqual([
+        expect.objectContaining({ video_id: id, playlist_id: list }),
+      ]);
+      const staged = await db().transaction((tx) =>
+        stageGeneration(tx, generation(id), inventory),
+      );
+      await db().transaction((tx) => enqueueCleanup(tx, cleanup(id)));
+      await pool.query('DELETE FROM videos WHERE id=$1', [id]);
+      expect(await rows('playlist_memberships')).toEqual([]);
+      expect(await rows('upload_sessions')).toEqual([
+        expect.objectContaining({
+          video_id: id,
+          key_digest: session(id).key_digest,
+        }),
+      ]);
+      expect(await rows('artifact_generations')).toEqual([
+        expect.objectContaining({ video_id: id, id: staged }),
+      ]);
+      expect(await rows('artifact_objects')).toHaveLength(3);
+      expect(await rows('cleanup_intents')).toEqual([
+        expect.objectContaining(cleanup(id)),
+      ]);
+    });
+
+    it('deduplicates cleanup, respects the due time and fences superseded cleanup claims', async () => {
+      await migrateThrough();
+      const source = cleanup(await activeVideo());
+      const enqueue = () =>
+        db().transaction((tx) => enqueueCleanup(tx, source));
+      expect((await Promise.all([enqueue(), enqueue()])).sort()).toEqual([
+        false,
+        true,
+      ]);
+      const [{ id }] = await rows('cleanup_intents');
+      const claim = (version: number) =>
+        db().transaction((tx) => claimCleanup(tx, id, version));
+      const finish = (version: number) =>
+        db().transaction((tx) => completeCleanup(tx, id, version));
+      await pool.query(
+        "UPDATE cleanup_intents SET due_at=now()+interval '1 hour'",
+      );
+      expect(await claim(0)).toBeNull();
+      await pool.query(
+        "UPDATE cleanup_intents SET due_at=now()-interval '1 hour'",
+      );
+      expect((await Promise.all([claim(0), claim(0)])).sort()).toEqual([
+        1,
+        null,
+      ]);
+      expect(await claim(1)).toBeNull();
+      await pool.query(
+        "UPDATE cleanup_intents SET lease_until=now()-interval '1 second'",
+      );
+      expect(await finish(1)).toBe(false);
+      await blockedReclaim('cleanup_intents', claim);
+      expect(await finish(1)).toBe(false);
+      expect(await finish(2)).toBe(true);
+      expect(await finish(2)).toBe(false);
+      expect(await claim(2)).toBeNull();
+      expect(await enqueue()).toBe(true);
+      expect(await rows('cleanup_intents')).toHaveLength(2);
+    });
+  });
+
   describe('0008 retry storage', () => {
     const letters = async () =>
       (
@@ -196,8 +586,8 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           )
         ).rows.map((r) => r.data);
       const before = await snapshot();
-      await migrateThrough();
-      await migrateThrough();
+      await migrateThrough(8);
+      await migrateThrough(8);
       expect(await snapshot()).toEqual(
         before.map((row) => ({ ...row, retry_at: null })),
       );
