@@ -1,6 +1,6 @@
 # BUG-026 - Lifecycle coverage could be absent from a passing build
 
-2026-12-31 · CI / transcoder · High · Resolved in the Phase E candidate, acceptance pending.
+2026-12-31 · CI / transcoder · High · Resolved and [integrated](../v2/PROGRESS.md#goal-12-completion). The following evidence records the original 60-case gate. [ADR-022](../decisions/ADR-022-durable-evidence.md) adds eight storage cases.
 
 ## 1. Symptoms and evidence
 
