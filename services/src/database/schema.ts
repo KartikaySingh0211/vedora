@@ -86,6 +86,8 @@ export const videos = pgTable(
     generate_subtitles: boolean('generate_subtitles').default(false).notNull(),
     include_watermark: boolean('include_watermark').default(false).notNull(),
     master_m3u8_key: text('master_m3u8_key'),
+    expected_generation_id: uuid('expected_generation_id'),
+    legacy_callback_attempt: integer('legacy_callback_attempt'),
     transcoded_size: bigint('transcoded_size', { mode: 'bigint' }),
     /**
      * Dual-state active job tracking identifier:
@@ -393,6 +395,7 @@ export const artifact_generations = pgTable(
     attempt: integer('attempt').notNull(),
     backend: backend(),
     bucket: text('bucket').notNull(),
+    receipt_digest: text('receipt_digest'),
     state: text('state', { enum: ['staged', 'published', 'retired'] })
       .default('staged')
       .notNull(),

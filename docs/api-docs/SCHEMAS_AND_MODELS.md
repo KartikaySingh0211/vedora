@@ -199,15 +199,18 @@ Defined in [`services/src/modules/transcoder/dto/`](../../services/src/modules/t
 `POST /api/v1/transcoder/process/:videoId` preserves the 202 body with required fields `status` (literal `enqueued`) and `videoId` (requested UUID). Acceptance confirms dispatch only. Internal [redelivery](../decisions/ADR-016-dispatch-recovery.md) preserves the identity. The worker reads source metadata from the database claim. The server uses the stored UUID internally. Missing or foreign videos return 404, ineligible videos 409 and unconfirmed publication 503. These errors use the documented `ErrorResponseDto`. See [manual dispatch outcomes](README.md#manual-dispatch-outcomes) and [ADR-013](../decisions/ADR-013-transcode-dispatch.md).
 
 ### `TranscoderWebhookDto`
-Signed payload posted to `POST /api/v1/transcoder/webhook`.
+Signed payload posted to `POST /api/v1/transcoder/webhook`. The three versioned fields travel together on every newly staged success or failure. Only legacy attempts explicitly marked at migration may omit the group. See [receipt encoding and retry rules](WEBHOOKS_AND_EVENTS.md#request-payload-transcoderwebhookdto) and [BUG-029](../bug-fixes/BUG-029-artifact-publication.md).
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `videoId` | `string` (UUID) | Yes | Target video ID |
-| `masterKey` | `string` | Yes | Path to generated `master.m3u8` |
+| `receiptVersion` | `1` | New work | Signed receipt format |
+| `generationId` | UUIDv4 | New work | Expected execution generation |
+| `inventorySha256` | string | New work | Lowercase 64-digit inventory digest |
+| `masterKey` | string | Conditional | Exact `videos/{videoId}/{generationId}/master.m3u8` for new work. Only a legacy failure may omit its legacy path or send an empty string. |
 | `totalDuration` | `number` | Yes | Verified video duration in seconds |
 | `renditions` | `string[]` | Yes | Transcoded ladders (e.g. `['720p', '1080p']`) |
-| `transcodedSize` | `number` | Yes | Cumulative byte size of all HLS TS chunks |
+| `transcodedSize` | `number` | Yes | Total bytes of all playlists and segments |
 | `status` | `'completed' \| 'failed'` | Yes | Transcode outcome |
 | `attempt` | `number` | Yes | Echo the exact execution identity (1-2147483647), including values above three. The internal cycle counter is separate. The [lease guard](../decisions/ADR-015-lease-ownership.md) also applies. See [ADR-014](../decisions/ADR-014-job-cycle.md). |
 | `errorMessage` | `string` | No | Optional diagnostic for `'failed'`. The service stores a [fixed summary](../decisions/ADR-017-transcode-failure-policy.md) and ignores retry hints in the text. |

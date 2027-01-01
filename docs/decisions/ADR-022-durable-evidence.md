@@ -1,5 +1,7 @@
 # ADR-022 — Durable upload and artifact evidence
 
+> [ADR-024](ADR-024-artifact-publication.md) updates publication, callback eligibility and playback for new generations. [BUG-029](../bug-fixes/BUG-029-artifact-publication.md) records verified failure cases. Earlier decisions below retain their historical context.
+
 2026-12-31 · [Goal 1.3 A](../v2/plans/goal-1.3.md) · Integrated in the goal branch. See [Phase A evidence](../v2/PROGRESS.md#goal-13-phase-a).
 
 ## Context

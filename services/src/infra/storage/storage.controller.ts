@@ -5,12 +5,12 @@ import {
   Req,
   Put,
   Get,
-  Logger,
   Inject,
   Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
+  ApiParam,
   ApiOperation,
   ApiQuery,
   ApiHeader,
@@ -20,7 +20,14 @@ import {
   ApiConsumes,
   ApiProduces,
 } from '@nestjs/swagger';
-import { StorageService } from './storage.service';
+import { createHash } from 'node:crypto';
+import {
+  artifactKey,
+  artifactMime,
+  publishedObject,
+  isGenerationAlias,
+} from './artifact-origin';
+import { StorageService, StorageTransferError } from './storage.service';
 import {
   canonicalRawKey,
   isRawKey,
@@ -31,18 +38,14 @@ import { receivePart } from './local-multipart';
 import type { Request, Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
-import { eq } from 'drizzle-orm';
 import { DRIZZLE_DB } from '../../database/database.module';
 import type { DrizzleDb } from '../../database/database.module';
-import * as schema from '../../database/schema';
 import { StorageUploadResponseDto } from './dto/storage-upload-response.dto';
 import { ErrorResponseDto } from '../../common/dto/error-response.dto';
 
 @ApiTags('Storage')
 @Controller('storage')
 export class StorageController {
-  private readonly logger = new Logger(StorageController.name);
-
   constructor(
     @Inject(DRIZZLE_DB)
     private readonly db: DrizzleDb,
@@ -127,7 +130,7 @@ export class StorageController {
   })
   @ApiHeader({
     name: 'range',
-    required: true,
+    required: false,
     description: 'HTTP byte range for video seeking (e.g. bytes=0-1048575)',
   })
   @ApiResponse({
@@ -160,11 +163,41 @@ export class StorageController {
   }
 
   @Get('hls/*')
+  @ApiParam({
+    name: 'path',
+    type: String,
+    description:
+      'Full slash-separated playlist or segment key beneath the HLS route',
+  })
+  @ApiHeader({
+    name: 'Range',
+    required: false,
+    description: 'Optional single byte range for the requested asset',
+  })
+  @ApiProduces('application/vnd.apple.mpegurl', 'video/mp2t')
+  @ApiOkResponse({
+    description: 'Complete HLS playlist or segment',
+    schema: { type: 'string', format: 'binary' },
+  })
+  @ApiResponse({
+    status: 206,
+    description: 'Requested byte range',
+    schema: { type: 'string', format: 'binary' },
+  })
+  @ApiResponse({
+    status: 416,
+    description: 'Requested byte range is unsatisfiable',
+  })
   @ApiOperation({
     summary:
       'Deliver HLS master manifests, variant playlists, and video transport stream segments',
     description:
-      'Delivers HLS playlists and .ts segments with proper video/mp2t and application/vnd.apple.mpegurl MIME types for adaptive bitrate streaming.',
+      'Generation assets require the published video pointer, matching inventory and verified origin bytes. Missing playlists never fall back to raw video.',
+  })
+  @ApiResponse({ status: 404, description: 'Missing or unpublished HLS asset' })
+  @ApiResponse({
+    status: 503,
+    description: 'Origin or verification unavailable',
   })
   async handleHlsStream(@Req() req: Request, @Res() res: Response) {
     const rawPath = req.path || req.url;
@@ -176,7 +209,57 @@ export class StorageController {
       return res.status(400).json({ error: 'HLS path key is required' });
     }
 
+    if (!key.endsWith('.m3u8') && !key.endsWith('.ts'))
+      return res.status(404).json({ error: 'HLS resource not found' });
     return this.serveFileByKey(key, req, res);
+  }
+
+  private async servePublishedArtifact(
+    key: string,
+    req: Request,
+    res: Response,
+  ) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    if (!this.storage)
+      return res.status(503).json({ error: 'Origin unavailable' });
+    let bytes: Buffer;
+    try {
+      const asset = await publishedObject(this.db, key);
+      if (!asset)
+        return res.status(404).json({ error: 'HLS resource not found' });
+      bytes = await this.storage.readArtifact(asset, key);
+      if (
+        BigInt(bytes.length) !== asset.size ||
+        createHash('sha256').update(bytes).digest('hex') !== asset.sha256
+      )
+        return res.status(503).json({ error: 'Artifact verification failed' });
+    } catch (error) {
+      if (
+        error instanceof StorageTransferError &&
+        error.reason === 'source_missing'
+      )
+        return res.status(404).json({ error: 'HLS resource not found' });
+      return res.status(503).json({ error: 'Origin unavailable' });
+    }
+
+    res.setHeader('Content-Type', artifactMime(key));
+    res.setHeader('Accept-Ranges', 'bytes');
+    const range = req.headers.range;
+    if (!range) return res.status(200).send(bytes);
+    const match = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const start = match?.[1]
+      ? Number(match[1])
+      : Math.max(0, bytes.length - Number(match?.[2]));
+    const end =
+      match?.[1] && match[2]
+        ? Math.min(Number(match[2]), bytes.length - 1)
+        : bytes.length - 1;
+    if (!match || start > end) {
+      res.setHeader('Content-Range', 'bytes */' + bytes.length);
+      return res.status(416).end();
+    }
+    res.setHeader('Content-Range', `bytes ${start}-${end}/${bytes.length}`);
+    return res.status(206).send(bytes.subarray(start, end + 1));
   }
 
   /**
@@ -185,6 +268,12 @@ export class StorageController {
   private async serveFileByKey(key: string, req: Request, res: Response) {
     if (typeof key !== 'string' || (isRawKey(key) && !canonicalRawKey(key)))
       return res.status(404).json({ error: 'Local object not found' });
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', '*');
+    if (artifactKey(key)) return this.servePublishedArtifact(key, req, res);
+    if (isGenerationAlias(key) || key.includes('%'))
+      return res.status(404).json({ error: 'Invalid storage key' });
     let origin: RawOrigin | undefined;
     try {
       origin = await rawOrigin(this.db, key);
@@ -192,12 +281,8 @@ export class StorageController {
       return res.status(503).json({ error: 'Storage identity unavailable' });
     }
 
-    res.setHeader('Access-Control-Allow-Origin', '*');
-    res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', '*');
-
     const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
-    let filePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
+    const filePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
 
     if (
       origin?.backend === 'r2' ||
@@ -213,43 +298,6 @@ export class StorageController {
       key.endsWith('.ts') ||
       key.includes('.m3u8') ||
       key.includes('.ts');
-
-    // If key points to an m3u8 manifest, check if raw uploaded video file exists on disk
-    if (
-      !fs.existsSync(filePath) &&
-      (key.includes('master.m3u8') || key.endsWith('.m3u8'))
-    ) {
-      const videoIdMatch = key.match(/videos\/([^/]+)\/master\.m3u8/);
-      if (videoIdMatch) {
-        const videoId = videoIdMatch[1];
-        try {
-          const [videoRecord] = await this.db
-            .select({ storage_key: schema.videos.storage_key })
-            .from(schema.videos)
-            .where(eq(schema.videos.id, videoId))
-            .limit(1);
-
-          if (
-            videoRecord?.storage_key &&
-            (await rawOrigin(this.db, videoRecord.storage_key))?.backend !==
-              'r2'
-          ) {
-            const rawPath = path.join(
-              objectsDir,
-              videoRecord.storage_key.replace(/[/\\]/g, '_'),
-            );
-            if (fs.existsSync(rawPath)) {
-              filePath = rawPath;
-            }
-          }
-        } catch {
-          this.logger.warn('Could not resolve video storage identity');
-          return res
-            .status(503)
-            .json({ error: 'Storage identity unavailable' });
-        }
-      }
-    }
 
     // If local video or HLS segment exists on disk, stream with HTTP 206 Partial Content (range requests)
     if (fs.existsSync(filePath)) {

@@ -26,41 +26,35 @@ Vedora exposes an asynchronous webhook ingestion endpoint for transcoding status
 
 ### Authentication & Signature Verification
 
-External workers sign the exact request bytes with the configured `TRANSCODER_WEBHOOK_SECRET` (at least 32 characters after trimming). Echo the job's positive integer `attempt` on success and failure, including identities above three. The example assumes execution 4. Never substitute the cycle position. See [ADR-014](../decisions/ADR-014-job-cycle.md).
+Post the exact JSON bytes signed with HMAC-SHA256 using the trimmed `TRANSCODER_WEBHOOK_SECRET` of at least 32 characters. Send the hexadecimal signature in `x-transcoder-signature` and set `Content-Type: application/json`. Echo the dispatch attempt even above three. Keep the signing secret and signed payload out of logs.
 
-#### Header:
-```
-x-transcoder-signature: <hex_encoded_hmac_sha256>
-Content-Type: application/json
-```
+For new work, a trusted dispatcher must first stage the immutable inventory and expected result using [stagePublication](../../services/src/modules/transcoder/artifact.store.ts) under the matching processing attempt. Give the producer the assigned identity and result fields. The service has no public endpoint for registering inventory. Block external cutover until the dispatcher supports this protocol. The built-in worker publishes directly.
 
-#### Calculating the Signature (Node.js Example):
+For a Node producer, serialize the staged result once and send the same string as the HTTP body.
+
 ```typescript
-import * as crypto from 'crypto';
+import { createHmac } from "node:crypto";
 
-const secret = process.env.TRANSCODER_WEBHOOK_SECRET?.trim();
-if (!secret || secret.length < 32) throw new Error('Configure webhook secret');
-const payload = JSON.stringify({
-  videoId: '3fa85f64-5717-4562-b3fc-2c963f66afa6',
-  masterKey: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8',
-  totalDuration: 120,
-  renditions: ['720p', '1080p'],
-  transcodedSize: 142606336,
-  attempt: 4,
-  status: 'completed',
-});
-
-const signature = crypto
-  .createHmac('sha256', secret)
-  .update(payload)
-  .digest('hex');
+function signReceipt(receipt: object) {
+  const secret = process.env.TRANSCODER_WEBHOOK_SECRET?.trim();
+  if (!secret || secret.length < 32) throw new Error("Configure webhook secret");
+  const body = JSON.stringify(receipt);
+  const signature = createHmac("sha256", secret).update(body).digest("hex");
+  return { body, headers: { "Content-Type": "application/json", "x-transcoder-signature": signature } };
+}
 ```
 
 ### Request Payload (`TranscoderWebhookDto`)
+
+This illustrates the shape. Substitute an actual staged receipt, including its digest, before signing.
+
 ```json
 {
+  "receiptVersion": 1,
   "videoId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-  "masterKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8",
+  "generationId": "a0b1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d",
+  "inventorySha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+  "masterKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/a0b1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d/master.m3u8",
   "totalDuration": 120,
   "renditions": ["720p", "1080p"],
   "transcodedSize": 142606336,
@@ -69,25 +63,19 @@ const signature = crypto
 }
 ```
 
-### Response
-- **`200 OK`**:
-  ```json
-  {
-    "success": true,
-    "message": "Video marked ready"
-  }
-  ```
-- With [guarded scheduling](../decisions/ADR-019-retry-scheduling.md) enabled, an eligible signed failure commits terminal evidence with the failed state. Free text cannot trigger an automatic retry. A stale callback creates no evidence.
-- Signed callbacks may write only the matching processing attempt when both owner and lease are absent or the lease has expired. Equality counts as expired. A Redis miss cannot override a live lease. A fenced failure returns `Fenced out: failure not registered`. See [BUG-020](../bug-fixes/BUG-020-lease-ownership.md).
-- Inspect `success`. An already ready video acknowledges only a completed callback matching both attempt and master key. A stale attempt or conflicting ready callback cannot overwrite the result. A registered failure also returns `success: false`.
-- A registered failure stores `external failure` regardless of `errorMessage`. Continue signing the entire raw body. Avoid sending credentials or private paths. [BUG-022](../bug-fixes/BUG-022-transcode-failure-policy.md) explains the change.
-- **`400 Bad Request`** for invalid payload or out-of-range attempt. **`401 Unauthorized`** for missing or invalid signing credentials. **`404 Not Found`** for unknown video.
+- Sort inventory by ascending case-sensitive relative path. Encode each entry as `[relative_path, size.toString(), sha256]` with a decimal byte-count string and lowercase hex digest. Compute lowercase SHA-256 over UTF-8 `JSON.stringify` of the ordered array of tuples. Include every playlist and segment. [Canonical implementation](../../services/src/modules/transcoder/artifact-inventory.ts).
+- The stored result digest binds version, video, attempt, generation, master key, duration, rendition array in master order, total bytes and inventory hash. The signature also covers the outcome. A version 1 failure sends the same staged fields with `status` set to `failed`. Only failures may include `errorMessage`. The service stores a fixed failure summary.
+- Legacy payloads omit all three receipt fields. Only an attempt marked by migration 0011 without an expected generation can use this path. Supply `videos/{videoId}/master.m3u8`. A legacy failure alone may omit the master or send an empty string. A contradictory explicit path is rejected. New claims clear the marker.
 
----
+### Response
+
+Read the body even for HTTP 200. A verified completion or matching completed replay returns `success: true`. If the response is lost, repeat the exact signed request. A registered failure, stale attempt, live worker, cleanup intent or conflicting result returns `success: false`. Recheck durable state before acting. The processing guard requires both owner and lease absent, or a lease expired by database time. With [guarded scheduling](../decisions/ADR-019-retry-scheduling.md), eligible signed failures also record terminal evidence.
+
+Malformed payloads can return 400, invalid authentication 401, and unknown videos 404. Origin verification unavailable returns 503. Retry the same signed receipt with backoff. An existing object with contradictory bytes cannot be promoted. See [ADR-024](../decisions/ADR-024-artifact-publication.md) and [BUG-029](../bug-fixes/BUG-029-artifact-publication.md).
 
 ## 3. Testing Webhooks Locally via Swagger UI & cURL
 
-Use an isolated test video and a real dispatch identity. Send the identical serialized payload and matching signature in Swagger UI or via cURL. Reformatting JSON changes the signed bytes. For cURL, provide the test signature through `SIGNATURE` and save the exact signed bytes to `payload.json` without a trailing newline.
+Use an isolated test video and pre-staged receipt. Send the identical serialized payload and matching signature in Swagger UI or via cURL. Reformatting JSON changes the signed bytes. For cURL, provide the test signature through `SIGNATURE` and save the exact signed bytes to `payload.json` without a trailing newline.
 
 ```bash
 curl -X POST "http://localhost:8080/api/v1/transcoder/webhook" \

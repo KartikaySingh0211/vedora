@@ -49,7 +49,7 @@ export class TranscoderController {
   @ApiOperation({
     summary: 'Webhook endpoint for external cloud transcoders',
     description:
-      'Receives job completion or failure callbacks from external transcoding workers. Verifies authenticity using HMAC-SHA256 signature in x-transcoder-signature header.',
+      'Sign the complete raw JSON with HMAC-SHA256. New callbacks require receiptVersion 1, generationId, inventorySha256 and the exact staged result fields. Only attempts marked at cutover can use the legacy payload.',
   })
   @ApiHeader({
     name: 'x-transcoder-signature',
@@ -60,8 +60,13 @@ export class TranscoderController {
   })
   @ApiOkResponse({
     description:
-      'Webhook successfully verified and video status updated to ready or failed',
+      'success is true for a verified publication or its exact replay. A registered failure, conflicting evidence or stale ownership returns success false.',
     type: TranscoderWebhookResponseDto,
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'Origin verification unavailable. Retry the same signed receipt.',
+    type: ErrorResponseDto,
   })
   @ApiBadRequestResponse({
     description: 'Invalid webhook payload structure',

@@ -259,10 +259,11 @@ describe('Recoverable multipart storage', () => {
       'https://cdn.example.test/' + key,
     );
     expect((await preview(alias)).status).toHaveBeenCalledWith(404);
-    db.limit.mockResolvedValueOnce([{ storage_key: key }]);
+    db.limit.mockClear();
     expect(
       (await preview('videos/' + randomUUID() + '/master.m3u8')).status,
     ).toHaveBeenCalledWith(404);
+    expect(db.limit).not.toHaveBeenCalled();
     Object.assign(storage, { r2BucketName: 'different-bucket' });
     expect((await preview(key)).status).toHaveBeenCalledWith(404);
     expect(await storage.getObjectBuffer(key)).toBeNull();

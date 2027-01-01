@@ -4,6 +4,7 @@ import { eq } from 'drizzle-orm';
 import { DRIZZLE_DB } from '../../database/database.module';
 import type { DrizzleDb } from '../../database/database.module';
 import * as schema from '../../database/schema';
+import { artifactKey } from '../../infra/storage/artifact-origin';
 import { StorageService } from '../../infra/storage/storage.service';
 import { UpdatePlayerSettingsDto } from './dto/update-player-settings.dto';
 
@@ -79,7 +80,9 @@ export class PlayerSettingsService {
         return created;
       }
     } catch (err) {
-      this.logger.warn(`Could not insert default player settings for ${userId}: ${err}`);
+      this.logger.warn(
+        `Could not insert default player settings for ${userId}: ${err}`,
+      );
     }
 
     const [refetched] = await this.db
@@ -150,7 +153,9 @@ export class PlayerSettingsService {
     try {
       settings = await this.getSettings(video.user_id);
     } catch (err) {
-      this.logger.warn(`Could not resolve player settings for user ${video.user_id}: ${err}`);
+      this.logger.warn(
+        `Could not resolve player settings for user ${video.user_id}: ${err}`,
+      );
     }
 
     // Open-source branding: users can configure their custom watermark
@@ -162,7 +167,20 @@ export class PlayerSettingsService {
     // If not yet transcoded, fallback to the raw storage_key (e.g. for previews).
     let streamUrl: string | null = null;
     if (video.master_m3u8_key) {
-      streamUrl = this.storageService.getPublicUrl(video.master_m3u8_key);
+      // The HLS gateway checks the live publication and inventory again for
+      // every dependency. Never substitute raw bytes for an invalid pointer.
+      const key = video.master_m3u8_key;
+      const parsed = artifactKey(key);
+      if (parsed) {
+        if (
+          video.status === 'ready' &&
+          parsed.video === video.id &&
+          parsed.relative === 'master.m3u8'
+        )
+          streamUrl = this.storageService.getPublicUrl(key);
+      } else if (key === `videos/${video.id}/master.m3u8`) {
+        streamUrl = this.storageService.getPublicUrl(key);
+      }
     } else if (video.storage_key) {
       streamUrl = this.storageService.getPublicUrl(video.storage_key);
     }

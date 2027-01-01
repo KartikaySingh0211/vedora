@@ -1,4 +1,17 @@
 import {
+  StorageService,
+  type ArtifactOrigin,
+} from '../src/infra/storage/storage.service';
+import { StorageController } from '../src/infra/storage/storage.controller';
+import {
+  publishedObject,
+  artifactFile,
+} from '../src/infra/storage/artifact-origin';
+import { TranscoderWebhookDto } from '../src/modules/transcoder/dto/transcoder-webhook.dto';
+import { DRIZZLE_DB } from '../src/database/database.module';
+import { Test } from '@nestjs/testing';
+import request from 'supertest';
+import {
   claimUpload,
   closeUpload,
   recordMembership,
@@ -9,6 +22,8 @@ import {
   completeCleanup,
   enqueueCleanup,
   stageGeneration,
+  publishGeneration,
+  stagePublication,
 } from '../src/modules/transcoder/artifact.store';
 import {
   ConflictException,
@@ -72,6 +87,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
   let worker: TranscoderService;
   const secret = randomUUID();
   const storage = {
+    readArtifact: jest.fn(),
     isR2Enabled: jest.fn(() => true),
     getDefaultBucketId: jest.fn(() => 'bucket'),
     createUpload: jest.fn(async () => randomUUID() as string),
@@ -141,7 +157,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 10) {
+  async function migrateThrough(last = 11) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -186,6 +202,447 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       parts: [{ PartNumber: 1, ETag: 'a'.repeat(32) }],
       uploadId: 'multipart',
     });
+
+  describe('Goal 1.3 C', () => {
+    const origin: ArtifactOrigin = { backend: 'local', bucket: 'vedora-local' };
+    const objects = new Map<string, Buffer>([
+      [
+        'master.m3u8',
+        Buffer.from(
+          '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=512000\n720p/index.m3u8\n',
+        ),
+      ],
+      [
+        '720p/index.m3u8',
+        Buffer.from(
+          '#EXTM3U\n#EXT-X-TARGETDURATION:4\n#EXTINF:4,\nsegment_000.ts\n#EXT-X-ENDLIST\n',
+        ),
+      ],
+      ['720p/segment_000.ts', Buffer.from([0x47, 1, 2, 3])],
+    ]);
+    const db = () => drizzle(pool, { schema });
+    const stage = (
+      id: string,
+      source: ArtifactOrigin = origin,
+      token?: string,
+    ) =>
+      db().transaction((tx) =>
+        stagePublication(
+          tx,
+          { video_id: id, attempt: 1, ...source },
+          [...objects].map(([relative_path, bytes]) => ({
+            relative_path,
+            size: BigInt(bytes.length),
+            sha256: createHash('sha256').update(bytes).digest('hex'),
+          })),
+          { totalDuration: 4, renditions: ['720p'] },
+          token,
+        ),
+      );
+    const deliver = (dto: TranscoderWebhookDto, receiver = worker) => {
+      const body = JSON.stringify(dto);
+      return receiver.handleWebhook(
+        'sha256=' + createHmac('sha256', secret).update(body).digest('hex'),
+        body,
+        dto,
+      );
+    };
+    const active = async () => {
+      await migrateThrough();
+      const id = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='processing',attempt=1,cycle_attempt=1,enqueue_state='processing' WHERE id=$1",
+        [id],
+      );
+      return id;
+    };
+    const claim = (id: string, token: string) =>
+      pool.query(
+        "UPDATE videos SET active_job_id=$2,heartbeat_lease=clock_timestamp()+interval '1 minute',expected_generation_id=NULL WHERE id=$1",
+        [id, token],
+      );
+    const states = async (id: string) =>
+      (
+        await pool.query(
+          'SELECT state FROM artifact_generations WHERE video_id=$1 ORDER BY state',
+          [id],
+        )
+      ).rows.map((r) => r.state);
+    beforeEach(() => {
+      storage.readArtifact
+        .mockReset()
+        .mockImplementation(async (_source: unknown, key: string) =>
+          objects.get(key.split('/').slice(3).join('/')),
+        );
+    });
+
+    it('allows only the exact pre-cutover attempt and video path during the 0011 upgrade', async () => {
+      await migrateThrough(10);
+      const old = await seed('uploaded', 0);
+      await pool.query(
+        "UPDATE videos SET status='processing',attempt=1,cycle_attempt=1,enqueue_state='processing' WHERE id=$1",
+        [old],
+      );
+      await migrateThrough();
+      expect((await read(old)).legacy_callback_attempt).toBe(1);
+      const before = await read(old);
+      const wrong = 'videos/' + randomUUID() + '/master.m3u8';
+      await expect(signed(old, 1, 'completed', wrong)).resolves.toMatchObject({
+        success: false,
+      });
+      expect(await read(old)).toEqual(before);
+      await expect(signed(old, 1, 'failed', wrong)).resolves.toMatchObject({
+        success: false,
+      });
+      expect(await read(old)).toEqual(before);
+      await expect(signed(old, 1)).resolves.toMatchObject({ success: true });
+      await expect(signed(old, 1)).resolves.toMatchObject({ success: true });
+      const fresh = await active();
+      expect((await read(fresh)).legacy_callback_attempt).toBeNull();
+      await expect(signed(fresh, 1)).resolves.toMatchObject({ success: false });
+      await expect(signed(fresh, 1, 'failed')).resolves.toMatchObject({
+        success: false,
+      });
+      expect((await read(fresh)).status).toBe('processing');
+    });
+
+    it('replays a signed receipt after the promotion response is lost and rejects conflicting fields', async () => {
+      const id = await active();
+      const receipt = await stage(id);
+      await expect(
+        deliver(receipt).then(() => {
+          throw Error('reply dropped');
+        }),
+      ).rejects.toThrow('reply dropped');
+      const winner = await read(id);
+      expect(winner).toMatchObject({
+        status: 'ready',
+        master_m3u8_key: receipt.masterKey,
+        duration: 4,
+        expected_generation_id: receipt.generationId,
+      });
+      expect(await states(id)).toEqual(['published']);
+      await expect(deliver(receipt)).resolves.toMatchObject({
+        success: true,
+        message: 'Video already ready (idempotent)',
+      });
+      const conflicts: Partial<TranscoderWebhookDto>[] = [
+        { totalDuration: 5 },
+        { transcodedSize: receipt.transcodedSize + 1 },
+        { renditions: ['360p'] },
+        { generationId: randomUUID() },
+        { inventorySha256: 'a'.repeat(64) },
+        { masterKey: 'videos/' + id + '/master.m3u8' },
+        { attempt: 2 },
+        { status: 'failed' },
+        { errorMessage: 'unexpected' },
+      ];
+      for (const patch of conflicts)
+        await expect(deliver({ ...receipt, ...patch })).resolves.toMatchObject({
+          success: false,
+        });
+      expect(await read(id)).toEqual(winner);
+    });
+
+    it('fences a delayed same-attempt write and receipt after the new owner publishes', async () => {
+      const id = await active();
+      await claim(id, 'old');
+      const first = await stage(id, origin, 'old');
+      const source = new StorageService(new ConfigService({}), db());
+      const dir = mkdtempSync(join(tmpdir(), 'generation-'));
+      const cwd = jest.spyOn(process, 'cwd').mockReturnValue(dir);
+      try {
+        let release!: () => void;
+        const delayed = new Promise<void>((r) => {
+          release = r;
+        }).then(() =>
+          source.putArtifact(
+            origin,
+            first.masterKey,
+            Buffer.from('late write'),
+          ),
+        );
+        await claim(id, 'winner');
+        const second = await stage(id, origin, 'winner');
+        expect(first.generationId).not.toBe(second.generationId);
+        for (const [relative, bytes] of [...objects].reverse())
+          await source.putArtifact(
+            origin,
+            second.masterKey.replace('master.m3u8', relative),
+            bytes,
+          );
+        await expect(
+          db().transaction((tx) =>
+            publishGeneration(tx, second, origin, 'winner'),
+          ),
+        ).resolves.toBe(true);
+        release();
+        await delayed;
+        expect(await source.readArtifact(origin, second.masterKey)).toEqual(
+          objects.get('master.m3u8'),
+        );
+        expect(await publishedObject(db(), first.masterKey)).toBeUndefined();
+        await expect(deliver(first)).resolves.toMatchObject({ success: false });
+        await expect(
+          db().transaction((tx) => publishGeneration(tx, first, origin, 'old')),
+        ).resolves.toBe(false);
+        expect((await read(id)).master_m3u8_key).toBe(second.masterKey);
+        expect(await states(id)).toEqual(['published', 'staged']);
+      } finally {
+        cwd.mockRestore();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('keeps a signed callback from displacing a live worker even when verification started earlier', async () => {
+      const id = await active();
+      const receipt = await stage(id);
+      let resume!: () => void, started!: () => void;
+      const pending = new Promise<void>((r) => {
+        resume = r;
+      });
+      const startedRead = new Promise<void>((r) => {
+        started = r;
+      });
+      storage.readArtifact.mockImplementationOnce(
+        async (_source: unknown, key: string) => {
+          started();
+          await pending;
+          return objects.get(key.split('/').slice(3).join('/'));
+        },
+      );
+      const callback = deliver(receipt);
+      await startedRead;
+      await claim(id, 'owner');
+      const current = await stage(id, origin, 'owner');
+      resume();
+      const [response, won] = await Promise.all([
+        callback,
+        db().transaction((tx) =>
+          publishGeneration(tx, current, origin, 'owner'),
+        ),
+      ]);
+      expect(response.success).toBe(false);
+      expect(won).toBe(true);
+      expect((await read(id)).master_m3u8_key).toBe(current.masterKey);
+      expect(await states(id)).toEqual(['published', 'staged']);
+    });
+
+    it('fails closed on unavailable or corrupt origin bytes and on a changed inventory', async () => {
+      const id = await active(),
+        receipt = await stage(id);
+      storage.readArtifact.mockRejectedValueOnce(Error('outage'));
+      await expect(deliver(receipt)).rejects.toMatchObject({ status: 503 });
+      storage.readArtifact.mockResolvedValueOnce(Buffer.from('corrupt'));
+      await expect(deliver(receipt)).resolves.toMatchObject({ success: false });
+      await pool.query(
+        "UPDATE artifact_objects SET size=size+1 WHERE generation_id=$1 AND relative_path='720p/index.m3u8'",
+        [receipt.generationId],
+      );
+      await expect(deliver(receipt)).resolves.toMatchObject({ success: false });
+      expect((await read(id)).status).toBe('processing');
+      expect(await states(id)).toEqual(['staged']);
+    });
+
+    it('blocks both promotion and signed failure after a cleanup intent is committed', async () => {
+      const id = await active(),
+        receipt = await stage(id);
+      await db().transaction((tx) =>
+        enqueueCleanup(tx, {
+          video_id: id,
+          ...origin,
+          object_key: receipt.masterKey,
+          due_at: new Date(),
+        }),
+      );
+      const before = await read(id);
+      await expect(deliver(receipt)).resolves.toMatchObject({ success: false });
+      await expect(
+        deliver({ ...receipt, status: 'failed' }),
+      ).resolves.toMatchObject({ success: false });
+      expect(await read(id)).toEqual(before);
+      expect(await states(id)).toEqual(['staged']);
+      // The callback's first read can see a valid pre-cutover job while
+      // cleanup holds its row lock. Verify a fresh intent check after waiting.
+      const histories: [boolean, string, boolean][] = [];
+      for (const outcome of ['completed', 'failed'] as const) {
+        const legacy = await active();
+        await pool.query(
+          'UPDATE videos SET legacy_callback_attempt=1 WHERE id=$1',
+          [legacy],
+        );
+        const original = await read(legacy);
+        let callback!: ReturnType<typeof signed>;
+        await db().transaction(async (tx) => {
+          await enqueueCleanup(tx, {
+            video_id: legacy,
+            ...origin,
+            object_key: 'videos/' + legacy + '/master.m3u8',
+            due_at: new Date(),
+          });
+          callback = signed(legacy, 1, outcome);
+          for (let tries = 0; tries < 200; tries++) {
+            const waiting = await pool.query(
+              "SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock' AND cardinality(pg_blocking_pids(pid))>0",
+            );
+            if (waiting.rowCount) return;
+            await delay(10);
+          }
+          throw Error('Callback did not wait for cleanup');
+        });
+        const result = await callback;
+        const latest = await read(legacy);
+        histories.push([
+          result.success,
+          latest.status,
+          JSON.stringify(original) === JSON.stringify(latest),
+        ]);
+      }
+      expect(histories).toEqual([
+        [false, 'processing', true],
+        [false, 'processing', true],
+      ]);
+    });
+    it.each(['local', 'r2'])(
+      'fetches the verified master, variant and segment from the %s gateway only after publication',
+      async (mode) => {
+        const id = await active();
+        const config = new ConfigService({
+          transcoder: { webhookSecret: secret },
+          r2:
+            mode === 'r2'
+              ? {
+                  accountId: 'fixture',
+                  accessKeyId: 'fixture',
+                  secretAccessKey: 'fixture',
+                  bucketName: 'public',
+                  artifactBucket: 'private',
+                  artifactBucketPrivate: true,
+                  publicUrl: 'https://example.invalid',
+                }
+              : {},
+        });
+        const service = new StorageService(config, db());
+        const target = service.artifactOrigin();
+        expect(target.backend).toBe(mode);
+        const receipt = await stage(id, target);
+        const remote = new Map<string, Buffer>();
+        if (mode === 'r2') {
+          (service as any).s3Client.send = jest.fn(
+            async ({
+              input,
+            }: {
+              input: {
+                Bucket: string;
+                Key: string;
+                Body?: Buffer;
+                IfNoneMatch?: string;
+              };
+            }) => {
+              expect(input.Bucket).toBe('private');
+              if (input.Body) {
+                expect(input.IfNoneMatch).toBe('*');
+                if (remote.has(input.Key)) throw Error('exists');
+                remote.set(input.Key, Buffer.from(input.Body));
+                return {};
+              }
+              const bytes = remote.get(input.Key);
+              if (!bytes)
+                throw Object.assign(Error('absent'), {
+                  $metadata: { httpStatusCode: 404 },
+                  name: 'NoSuchKey',
+                });
+              return { Body: { transformToByteArray: async () => bytes } };
+            },
+          );
+        }
+        const source = new TranscoderService(
+          db(),
+          redis as any,
+          service,
+          config,
+          {} as any,
+        );
+        const mod = await Test.createTestingModule({
+          controllers: [StorageController],
+          providers: [
+            { provide: DRIZZLE_DB, useValue: db() },
+            { provide: StorageService, useValue: service },
+          ],
+        }).compile();
+        const app = mod.createNestApplication();
+        app.setGlobalPrefix('api/v1');
+        await app.init();
+        const dir = mkdtempSync(join(tmpdir(), 'gateway-'));
+        const cwd = jest.spyOn(process, 'cwd').mockReturnValue(dir);
+        try {
+          const http = request(app.getHttpServer());
+          const master = new URL(service.getPublicUrl(receipt.masterKey));
+          expect(master.pathname).toBe(
+            '/api/v1/storage/hls/' + receipt.masterKey,
+          );
+          const variant = new URL('720p/index.m3u8', master);
+          const segment = new URL('segment_000.ts', variant);
+          const key = (relative: string) =>
+            receipt.masterKey.replace('master.m3u8', relative);
+          for (const [relative, bytes] of [...objects].reverse())
+            await service.putArtifact(target, key(relative), bytes);
+          for (const url of [master, variant, segment])
+            await http.get(url.pathname).expect(404);
+          await http
+            .get('/api/v1/storage/stream')
+            .query({ key: receipt.masterKey })
+            .expect(404);
+          await expect(deliver(receipt, source)).resolves.toMatchObject({
+            success: true,
+          });
+          await expect(
+            service.putArtifact(
+              target,
+              receipt.masterKey,
+              Buffer.from('late overwrite'),
+            ),
+          ).rejects.toThrow();
+          for (const [url, relative] of [
+            [master, 'master.m3u8'],
+            [variant, '720p/index.m3u8'],
+            [segment, '720p/segment_000.ts'],
+          ] as const) {
+            const response = await http
+              .get(url.pathname)
+              .buffer(true)
+              .parse((res, done) => {
+                const chunks: Buffer[] = [];
+                res.on('data', (chunk: Buffer) =>
+                  chunks.push(Buffer.from(chunk)),
+                );
+                res.on('end', () => done(null, Buffer.concat(chunks)));
+              })
+              .expect(200);
+            expect(response.body).toEqual(objects.get(relative));
+          }
+          await http
+            .get('/api/v1/storage/stream')
+            .query({ key: receipt.masterKey.replaceAll('/', '_') })
+            .expect(404);
+          await http
+            .get(new URL('360p/index.m3u8', master).pathname)
+            .expect(404);
+          const child = key('720p/index.m3u8');
+          if (mode === 'local') writeFileSync(artifactFile(child), 'bad');
+          else remote.set(child, Buffer.from('bad'));
+          await http.get(variant.pathname).expect(503);
+          if (mode === 'local') rmSync(artifactFile(child));
+          else remote.delete(child);
+          await http.get(variant.pathname).expect(404);
+        } finally {
+          cwd.mockRestore();
+          await app.close();
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
+  });
 
   describe('Goal 1.3 B', () => {
     const metadata = { title: 'Video', slug: 'video', size: 100 };
@@ -613,7 +1070,16 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       const before = await snapshot();
       await migrateThrough();
       await migrateThrough();
-      expect(await snapshot()).toEqual(before);
+      expect(await snapshot()).toEqual(
+        before.map((snapshot) => ({
+          ...snapshot,
+          videos: snapshot.videos.map((row: { id: string }) => ({
+            ...row,
+            expected_generation_id: null,
+            legacy_callback_attempt: row.id === ready ? 1 : null,
+          })),
+        })),
+      );
       await expectEmpty();
       expect(await db().select().from(schema.videos)).toHaveLength(4);
     });
@@ -1618,7 +2084,11 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
         return id;
       }
 
-      async function expectReplacement(id: string, attempt: number, cycle: number) {
+      async function expectReplacement(
+        id: string,
+        attempt: number,
+        cycle: number,
+      ) {
         expect(await read(id)).toMatchObject({
           status: 'uploaded',
           enqueue_state: 'enqueued',
@@ -1655,11 +2125,12 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
             retry().retryTranscode(id, 'owner'),
             retry().retryTranscode(id, 'other'),
           ]);
-          expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
-          expect(attempts.filter((r) => r.status === 'rejected')).toMatchObject([
-            { reason: { status: 400 } },
-            { reason: { status: 404 } },
-          ]);
+          expect(attempts.filter((r) => r.status === 'fulfilled')).toHaveLength(
+            1,
+          );
+          expect(attempts.filter((r) => r.status === 'rejected')).toMatchObject(
+            [{ reason: { status: 400 } }, { reason: { status: 404 } }],
+          );
           await expectReplacement(id, 4, 1);
           expect(await lettersFor(id)).toEqual([
             expect.objectContaining({
@@ -1677,8 +2148,17 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           const id = await reserve(3);
           const live = round % 2 === 0;
           await processing(id, live);
+          await pool.query(
+            'UPDATE videos SET legacy_callback_attempt=attempt WHERE id=$1',
+            [id],
+          );
           const [marked, callback] = await Promise.all([
-            makeWorker().markWorkerJobFailed(id, new Error('unknown'), 3, 'owner'),
+            makeWorker().markWorkerJobFailed(
+              id,
+              new Error('unknown'),
+              3,
+              'owner',
+            ),
             signed(id, 3, 'failed'),
           ]);
           expect(marked).toBe(live);
@@ -1780,7 +2260,9 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           attempt: 3,
           cycle_attempt: 3,
         });
-        await pool.query('DROP TRIGGER reject_at_commit ON transcode_dead_letters');
+        await pool.query(
+          'DROP TRIGGER reject_at_commit ON transcode_dead_letters',
+        );
         await pool.query(
           "UPDATE videos SET heartbeat_lease=now()-interval '1 minute' WHERE id=$1",
           [id],
@@ -1837,10 +2319,12 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
 
       it('executes one attempt after push response loss and duplicate publication', async () => {
         const id = await due();
-        jest.spyOn(adapter, 'rpush').mockImplementationOnce(async (key, raw) => {
-          await client.rpush(key, raw);
-          throw new Error('response lost after push');
-        });
+        jest
+          .spyOn(adapter, 'rpush')
+          .mockImplementationOnce(async (key, raw) => {
+            await client.rpush(key, raw);
+            throw new Error('response lost after push');
+          });
         expect(await makeWorker().dispatchDueRetries()).toEqual([]);
         expect(await queued()).toEqual([delivery(id, 2)]);
         expect(await read(id)).toMatchObject({
@@ -1942,7 +2426,8 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           });
         }
         expect(
-          (await pool.query('SELECT video_id FROM transcode_dead_letters')).rows,
+          (await pool.query('SELECT video_id FROM transcode_dead_letters'))
+            .rows,
         ).toEqual([]);
         expect(await copies()).toEqual([]);
       }, 60000);
@@ -2528,6 +3013,10 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       it('wins one signed terminal write and resolves it transactionally during pause', async () => {
         const id = await reserve();
         await processing(id, false);
+        await pool.query(
+          'UPDATE videos SET legacy_callback_attempt=attempt WHERE id=$1',
+          [id],
+        );
         const responses = await Promise.all([
           signed(id, 1, 'failed'),
           signed(id, 1, 'failed'),
@@ -2620,9 +3109,11 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
           ]);
           const failed = await read(id);
           const evidence = await letters();
-          await expect(video.retryTranscode(id, 'owner')).rejects.toMatchObject({
-            status: 400,
-          });
+          await expect(video.retryTranscode(id, 'owner')).rejects.toMatchObject(
+            {
+              status: 400,
+            },
+          );
           expect(await read(id)).toEqual(failed);
           expect(await letters()).toEqual(evidence);
           expect(evidence[0].resolved_at).toBeNull();

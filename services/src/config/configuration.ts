@@ -19,6 +19,8 @@ export interface AppConfig {
     accessKeyId?: string;
     secretAccessKey?: string;
     bucketName?: string;
+    artifactBucket?: string;
+    artifactBucketPrivate?: boolean;
     publicUrl?: string;
   };
   transcoder: {
@@ -50,6 +52,8 @@ export default (): AppConfig => ({
     accessKeyId: process.env.R2_ACCESS_KEY_ID,
     secretAccessKey: process.env.R2_SECRET_ACCESS_KEY,
     bucketName: process.env.R2_BUCKET_NAME,
+    artifactBucket: process.env.R2_ARTIFACT_BUCKET,
+    artifactBucketPrivate: process.env.R2_ARTIFACT_BUCKET_PRIVATE === 'true',
     publicUrl: process.env.R2_PUBLIC_URL || process.env.STORAGE_CDN_URL,
   },
   transcoder: {

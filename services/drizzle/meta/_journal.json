@@ -78,6 +78,13 @@
       "when": 1798739891669,
       "tag": "0010_upload_completion",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "7",
+      "when": 1798790532173,
+      "tag": "0011_artifact_publication",
+      "breakpoints": true
     }
   ]
 }

@@ -1,11 +1,10 @@
+import { generationId, renderFixture, withPublication } from '../../../test/fixtures/artifact.fixture';
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import { Logger, UnauthorizedException } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import { TranscoderService, RENDITION_LADDER } from './transcoder.service';
 import { FfmpegService } from './ffmpeg.service';
 import { DRIZZLE_DB } from '../../database/database.module';
@@ -42,7 +41,7 @@ describe('TranscoderService', () => {
         {
           id: '00000000-0000-0000-0000-000000000001',
           user_id: 'user_1',
-          status: 'processing',
+          status: 'processing', legacy_callback_attempt: 1, attempt: 1,
           master_m3u8_key: null,
           transcoded_size: null,
         },
@@ -93,6 +92,8 @@ describe('TranscoderService', () => {
           fs.writeFileSync(filePath, 'dummy content');
           return true;
         }),
+      artifactOrigin:jest.fn(()=>({backend:'local',bucket:'vedora-local'})),
+      putArtifact:jest.fn().mockResolvedValue(undefined),
       uploadDirectBuffer: jest
         .fn()
         .mockResolvedValue({ success: true, key: 'test-key' }),
@@ -133,30 +134,10 @@ describe('TranscoderService', () => {
           segmentDurationSec: 4,
         },
       ]),
-      transcodeToHls: jest.fn().mockImplementation(async () => {
-        const dummyFile = path.join(
-          os.tmpdir(),
-          `dummy-test-${Date.now()}.m3u8`,
-        );
-        fs.writeFileSync(dummyFile, '#EXTM3U\n');
-        return {
-          masterPlaylistPath: dummyFile,
-          masterPlaylistContent:
-            '#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2928000\n720p/index.m3u8\n',
-          generatedFiles: [
-            {
-              relativePath: 'master.m3u8',
-              absolutePath: dummyFile,
-              sizeBytes: 50,
-              contentType: 'application/vnd.apple.mpegurl',
-            },
-          ],
-          totalTranscodedBytes: 50n,
-          probedDuration: 20,
-        };
-      }),
+      transcodeToHls: jest.fn().mockImplementation(renderFixture),
     };
 
+    withPublication(mockDb);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TranscoderService,
@@ -255,10 +236,13 @@ describe('TranscoderService', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'ready',
-          master_m3u8_key: 'videos/vid-123/master.m3u8',
+          master_m3u8_key: `videos/vid-123/${generationId}/master.m3u8`,
         }),
       );
-      expect(mockStorageService.uploadDirectBuffer).toHaveBeenCalled();
+      expect(mockStorageService.uploadDirectBuffer).not.toHaveBeenCalled();
+      expect(mockStorageService.putArtifact.mock.calls.map((args:unknown[])=>args[1])).toEqual(
+        ['720p/segment_000.ts','720p/index.m3u8','master.m3u8'].map(name=>'videos/vid-123/'+generationId+'/'+name)
+      );
     });
   });
 
@@ -394,6 +378,10 @@ describe('TranscoderService', () => {
           user_id: 'user_1',
           attempt: 1,
           status: 'ready',
+          legacy_callback_attempt: 1,
+          duration:payloadDto.totalDuration,
+          resolutions:payloadDto.renditions,
+          transcoded_size:BigInt(payloadDto.transcodedSize),
           master_m3u8_key: payloadDto.masterKey,
         },
       ]);

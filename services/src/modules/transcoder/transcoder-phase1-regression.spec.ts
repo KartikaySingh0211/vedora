@@ -1,3 +1,4 @@
+import { renderFixture, withPublication } from '../../../test/fixtures/artifact.fixture';
 /* eslint-disable @typescript-eslint/no-unsafe-assignment, @typescript-eslint/no-unsafe-member-access, @typescript-eslint/no-unsafe-call, @typescript-eslint/no-unsafe-return */
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
@@ -8,8 +9,6 @@ import {
 } from '@nestjs/common';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import { TranscoderService } from './transcoder.service';
 import { FfmpegService } from './ffmpeg.service';
 import { DRIZZLE_DB } from '../../database/database.module';
@@ -56,7 +55,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
             {
               id: videoId,
               user_id: 'user_1',
-              status: 'processing',
+              status: 'processing', legacy_callback_attempt: 1,
               attempt: 1,
               master_m3u8_key: null,
               transcoded_size: null,
@@ -111,6 +110,8 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
           fs.writeFileSync(filePath, 'dummy binary content');
           return true;
         }),
+      artifactOrigin:jest.fn(()=>({backend:'local',bucket:'vedora-local'})),
+      putArtifact:jest.fn().mockResolvedValue(undefined),
       uploadDirectBuffer: jest
         .fn()
         .mockResolvedValue({ success: true, key: 'test-key' }),
@@ -146,26 +147,10 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
           segmentDurationSec: 4,
         },
       ]),
-      transcodeToHls: jest.fn().mockImplementation(async () => {
-        const dummyMaster = path.join(os.tmpdir(), `test-master-${Date.now()}.m3u8`);
-        fs.writeFileSync(dummyMaster, '#EXTM3U\n');
-        return {
-          masterPlaylistPath: dummyMaster,
-          masterPlaylistContent: '#EXTM3U\n#EXT-X-VERSION:3\n720p/index.m3u8\n',
-          generatedFiles: [
-            {
-              relativePath: 'master.m3u8',
-              absolutePath: dummyMaster,
-              sizeBytes: 60,
-              contentType: 'application/vnd.apple.mpegurl',
-            },
-          ],
-          totalTranscodedBytes: 60n,
-          probedDuration: 30,
-        };
-      }),
+      transcodeToHls: jest.fn().mockImplementation(renderFixture),
     };
 
+    withPublication(mockDb);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TranscoderService,
@@ -325,6 +310,10 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
           user_id: 'user_1',
           attempt: 1,
           status: 'ready',
+          legacy_callback_attempt: 1,
+          duration:sampleDto.totalDuration,
+          resolutions:sampleDto.renditions,
+          transcoded_size:BigInt(sampleDto.transcodedSize),
           master_m3u8_key: sampleDto.masterKey,
         },
       ]);
@@ -403,10 +392,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
     });
 
     it('should fail and never mark ready if storage upload fails for an output asset', async () => {
-      mockStorageService.uploadDirectBuffer.mockResolvedValueOnce({
-        success: false,
-        error: 'S3 Connection Reset',
-      });
+      mockStorageService.putArtifact.mockRejectedValueOnce(new Error('Failed to upload transcoded asset'));
 
       await expect(service.executeTranscoding(jobPayload)).rejects.toThrow(
         /Failed to upload transcoded asset/,
@@ -429,7 +415,7 @@ describe('Transcoder Phase 1 Security & Reliability Regressions', () => {
       });
 
       await expect(service.executeTranscoding(jobPayload)).rejects.toThrow(
-        /Master playlist content missing/,
+        /^Master playlist content missing after FFmpeg execution$/,
       );
 
       const updateCalls = mockDb.set.mock.calls;

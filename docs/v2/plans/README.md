@@ -17,4 +17,4 @@ After auditing a goal, create goal-X.Y.md here and link it below. Follow the roo
 
 - [1.1 · Reliable job lifecycle and state management](goal-1.1.md) — v1 complete, integrated at 1b569bf
 - [1.2 · Retry strategies and dead-letter queue](goal-1.2.md) — [complete](../PROGRESS.md#goal-12-completion)
-- [1.3 · Crash recovery, idempotency and data consistency](goal-1.3.md) — revision 1 approved, [Phase A integrated](../PROGRESS.md#goal-13-phase-a), [Phase B under verification](../PROGRESS.md#goal-13-phase-b)
+- [1.3 · Crash recovery, idempotency and data consistency](goal-1.3.md) — revision 1 approved, [Phase A integrated](../PROGRESS.md#goal-13-phase-a), [Phase B integrated](../PROGRESS.md#goal-13-phase-b), [Phase C under verification](../PROGRESS.md#goal-13-phase-c)

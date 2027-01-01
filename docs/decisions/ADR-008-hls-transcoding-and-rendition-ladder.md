@@ -1,5 +1,7 @@
 # ADR-008: Asynchronous HLS Transcoding Pipeline and Rendition Ladder
 
+> [ADR-024](ADR-024-artifact-publication.md) updates publication, callback eligibility and playback for new generations. [BUG-029](../bug-fixes/BUG-029-artifact-publication.md) records verified failure cases. Earlier decisions below retain their historical context.
+
 ## Status
 Accepted
 

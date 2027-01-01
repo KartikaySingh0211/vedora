@@ -6,7 +6,7 @@ At every owner-approved goal completion, update this roadmap, the [progress reco
 
 - **1.1** — Reliable job lifecycle and state management. **COMPLETE** · [Plan and findings](plans/goal-1.1.md#finding-register) · [Integration evidence](PROGRESS.md#goal-11-completion)
 - **1.2** — Retry strategies and dead-letter queue. **COMPLETE** · [Plan and findings](plans/goal-1.2.md#evidence-and-finding-register) · [Integration evidence](PROGRESS.md#goal-12-completion)
-- **1.3** — Crash recovery, idempotency, and data consistency. **IN PROGRESS** · [Approved plan](plans/goal-1.3.md) · [Phase A integrated](PROGRESS.md#goal-13-phase-a) · [Phase B verification](PROGRESS.md#goal-13-phase-b)
+- **1.3** — Crash recovery, idempotency, and data consistency. **IN PROGRESS** · [Approved plan](plans/goal-1.3.md) · [Phase A integrated](PROGRESS.md#goal-13-phase-a) · [Phase B integrated](PROGRESS.md#goal-13-phase-b) · [Phase C verification](PROGRESS.md#goal-13-phase-c)
 - **1.4** — Resource management and graceful shutdown. **PENDING**
 
 ### Improvement 2 — Observability

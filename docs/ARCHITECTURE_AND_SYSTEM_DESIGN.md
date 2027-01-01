@@ -281,6 +281,7 @@ sequenceDiagram
     participant R2 as Cloudflare R2 (S3-Compatible Endpoint)
     participant DB as PostgreSQL
     participant Worker as Transcoder Worker (FFmpeg)
+    participant Origin as Private artifact origin
 
     Browser->>Browser: User selects video file & quality ceiling (e.g. 720p)
     Browser->>Queue: Enqueue upload & redirect user to /my-videos
@@ -315,8 +316,13 @@ sequenceDiagram
     Worker->>Worker: Dequeue transcode job & probe media metadata
     Worker->>Worker: Expand quality ceiling to Adaptive Ladder (No-Upscaling)
     Worker->>Worker: Transcode H.264/AAC variants & generate master.m3u8
-    Worker->>R2: Upload master.m3u8, index.m3u8 files, & .ts segments
-    Worker->>API: Transition status to 'ready' with resolutions array
+    Worker->>DB: Stage generation, origin and inventory
+    Worker->>Origin: Create and read back segments, variants, then master
+    Worker->>DB: Publish verified generation and ready pointer under guard
+    Browser->>API: GET master and relative child resources
+    API->>DB: Match published pointer and inventory per request
+    API->>Origin: Read pinned bytes and verify digest
+    API-->>Browser: Verified HLS asset or range
 ```
 [ADR-023](decisions/ADR-023-recoverable-uploads.md) and [BUG-028](bug-fixes/BUG-028-recoverable-uploads.md) describe reconciliation. For local uploads the API replaces R2 with session-bound PUTs, immutable files, sealed assembly and verified atomic promotion. New local keys use `raw/local/<uuid>.mp4`. Raw readers resolve the persisted backend and bucket. A bound remote preview may redirect to its configured HTTPS origin. [API recovery instructions](api-docs/README.md#recovering-an-upload) cover ambiguous responses.
 
@@ -372,14 +378,13 @@ If progress is $100\%$, the UI transitions immediately to `"Finalizing multipart
 
 ### 6.2 Cloudflare R2 Storage Hierarchy: Raw Ingestion vs. HLS Delivery
 
-Vedora maintains clean architectural isolation between raw master video uploads and transcoded adaptive streaming assets in Cloudflare R2 object storage:
+[ADR-024](decisions/ADR-024-artifact-publication.md) separates new generation delivery from raw ingestion and legacy public masters. [BUG-029](bug-fixes/BUG-029-artifact-publication.md) covers races and integrity checks. A fresh generation UUID isolates each execution, even when the attempt is reused. Local artifacts use hashed filenames in a separate directory. The logical R2 layout is shown below.
 
 ```text
-cloudflare-r2-bucket/
-├── raw/
-│   └── r2/<uuid>.mp4                   # Unique object per new R2 upload session
+raw-bucket/raw/r2/<uuid>.mp4
+private-artifact-bucket/
 └── videos/
-    └── <videoId>/
+    └── <videoId>/<generationId>/
         ├── master.m3u8                 # RFC 8216 multivariant master playlist
         ├── 1080p/                      # 1080p FHD rendition folder
         │   ├── index.m3u8              # 1080p variant media playlist
@@ -414,8 +419,8 @@ Vedora uses a resilient Redis-backed queue without heavy third-party dependencie
 - **Dispatch intent**. The enqueued marker holds a stable job ID and timestamp. Initial publication failure attempts to restore pending only for the matching reservation. Ordinary pending work without a deadline is scanned after ten seconds. After fifteen minutes by default, the stale reservation scan checks valid main-queue deliveries, including the exact attempt and stable ID. It pages through 50 rows at a time. A processing copy alone cannot suppress replay. See [ADR-016](decisions/ADR-016-dispatch-recovery.md) and [BUG-021](bug-fixes/BUG-021-dispatch-recovery.md).
 - **Handoffs**. Shutdown pushes before removing the processing entry. If this fails, a sweeper can replay the matching uploaded/enqueued copy at the same attempt once the lock is absent. With scheduling disabled, recovery advances eligible expired attempts into uploaded/enqueued so a failed replacement push remains discoverable. Infrastructure errors retain processing entries for reconciliation.
 - **Heartbeat and ownership**. A 30-second heartbeat extends the 60-second database lease and any acquired 600-second Redis lock. Database renewal continues during degraded acquisition. Uploads require Redis ownership. Renewal, shutdown release and terminal worker writes require the current token, attempt, both processing states and a live lease. [ADR-015](decisions/ADR-015-lease-ownership.md) and [BUG-020](bug-fixes/BUG-020-lease-ownership.md) cover expiry and cleanup.
-- **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies one execution per video. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
-- **Completion and remaining limits**. A five-second PostgreSQL lock timeout applies only to acquiring the owned video row. Storage can hold the transaction open longer. A provider success followed by database rollback still requires reconciliation. Signed callbacks may finish an ownerless, leaseless processing attempt or one with an expired lease. Recovery requires an actual expired lease. See [BUG-019](bug-fixes/BUG-019-job-cycle.md) and [F05-F07](v2/plans/goal-1.1.md#finding-register).
+- **Execution identity**. The active job ID becomes a private worker token during processing. PostgreSQL `attempt` identifies a dispatch attempt. Each execution of that attempt gets separate scratch space and a fresh generation at staging. `cycle_attempt` counts the initial execution plus up to two automatic recoveries. Manual retry of a failed video advances identity and resets only the cycle to one. For example, after 3/3 the next manual cycle runs 4/1, 5/2 and 6/3. Redelivery and graceful handoff preserve both. The webhook echoes the dispatch identity. [ADR-014](decisions/ADR-014-job-cycle.md) covers cutover and integer exhaustion.
+- **Completion and remaining limits**. Provider I/O runs between short transactions. A lost response requires replay of the bound evidence. [Signed callbacks](api-docs/WEBHOOKS_AND_EVENTS.md) require the expected result and an ownerless, leaseless processing attempt or an expired lease. A waiting callback rechecks the cleanup guard after acquiring the row lock. Legacy eligibility ends on a new claim.
 - **Graceful Shutdown & Child Process Await**: On `SIGTERM`/`SIGINT`, workers stop polling, issue `SIGTERM` to active FFmpeg child processes, await graceful termination (10s), escalate to `SIGKILL` if necessary, purge local scratch directories, and only then safely release Redis locks.
 
 #### Transcode failure decisions
@@ -511,14 +516,15 @@ flowchart TD
         Worker[NestJS Headless Worker Container]
         FFmpegProc[FFmpeg Child Process]
         ScratchDir[Local Scratch Disk /tmp]
-        R2Storage[Cloudflare R2 Object Storage]
+        R2Storage[Private R2 or shared local origin]
 
         Worker -->|4. Atomic RPOPLPUSH| APIQueue
         Worker -->|5. Claim current attempt and load stored media fields| APIDB
         Worker -->|6. Spawn FFmpeg & Track PID| FFmpegProc
         FFmpegProc -->|7. Write HLS Chunks| ScratchDir
-        Worker -->|8. Upload Variants & Master Manifest| R2Storage
-        Worker -->|9. Fenced Ready Transition\n(status='ready')| APIDB
+        Worker -->|8. Stage generation inventory| APIDB
+        Worker -->|9. Write and verify segments then playlists| R2Storage
+        Worker -->|10. Fenced Ready Transition\n(status='ready')| APIDB
     end
 ```
 

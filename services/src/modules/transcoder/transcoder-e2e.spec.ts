@@ -1,3 +1,4 @@
+import { generationId, withPublication } from '../../../test/fixtures/artifact.fixture';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import * as cp from 'child_process';
@@ -153,6 +154,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
       }),
     };
 
+    withPublication(mockDb);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TranscoderService,
@@ -174,10 +176,9 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     const uploadedBuffers: Record<string, Buffer> = {};
     jest
-      .spyOn(storageService, 'uploadDirectBuffer')
-      .mockImplementation(async (key, buf) => {
+      .spyOn(storageService, 'putArtifact')
+      .mockImplementation(async (_origin, key, buf) => {
         uploadedBuffers[key] = buf;
-        return { success: true, key };
       });
 
     await service.executeTranscoding({
@@ -197,14 +198,14 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     expect(mockDb.set).toHaveBeenCalledWith(
       expect.objectContaining({
         status: 'ready',
-        master_m3u8_key: 'videos/test-video-id-01/master.m3u8',
+        master_m3u8_key: `videos/test-video-id-01/${generationId}/master.m3u8`,
       }),
     );
 
     // 2. Verify master manifest was uploaded and valid
-    expect(uploadedBuffers['videos/test-video-id-01/master.m3u8']).toBeDefined();
+    expect(uploadedBuffers[`videos/test-video-id-01/${generationId}/master.m3u8`]).toBeDefined();
     const masterText = uploadedBuffers[
-      'videos/test-video-id-01/master.m3u8'
+      `videos/test-video-id-01/${generationId}/master.m3u8`
     ].toString('utf8');
     expect(masterText).toContain('#EXTM3U');
     expect(masterText).toContain('360p/index.m3u8');
@@ -213,20 +214,20 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
 
     // 3. Verify variant playlist was uploaded
     expect(
-      uploadedBuffers['videos/test-video-id-01/360p/index.m3u8'],
+      uploadedBuffers[`videos/test-video-id-01/${generationId}/360p/index.m3u8`],
     ).toBeDefined();
     const variantText = uploadedBuffers[
-      'videos/test-video-id-01/360p/index.m3u8'
+      `videos/test-video-id-01/${generationId}/360p/index.m3u8`
     ].toString('utf8');
     expect(variantText).toContain('#EXT-X-TARGETDURATION');
     expect(variantText).toContain('segment_000.ts');
 
     // 4. Verify actual .ts segment was uploaded
     expect(
-      uploadedBuffers['videos/test-video-id-01/360p/segment_000.ts'],
+      uploadedBuffers[`videos/test-video-id-01/${generationId}/360p/segment_000.ts`],
     ).toBeDefined();
     expect(
-      uploadedBuffers['videos/test-video-id-01/360p/segment_000.ts'].length,
+      uploadedBuffers[`videos/test-video-id-01/${generationId}/360p/segment_000.ts`].length,
     ).toBeGreaterThan(0);
   });
 
@@ -264,7 +265,7 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     if (!fs.existsSync(realVideoPath)) return;
 
     jest
-      .spyOn(storageService, 'uploadDirectBuffer')
+      .spyOn(storageService, 'putArtifact')
       .mockRejectedValueOnce(
         new Error('Upload failed to C:\\vedora\\secrets\\bucket_token.key'),
       );
@@ -323,8 +324,8 @@ describe('TranscoderService Real FFmpeg Pipeline', () => {
     if (!fs.existsSync(realVideoPath)) return;
 
     jest
-      .spyOn(storageService, 'uploadDirectBuffer')
-      .mockResolvedValue({ success: true, key: 'test' });
+      .spyOn(storageService, 'putArtifact')
+      .mockResolvedValue(undefined);
 
     await service.executeTranscoding({
       videoId: 'lock-test-vid',

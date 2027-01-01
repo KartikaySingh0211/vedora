@@ -562,14 +562,6 @@ export class FfmpegService {
       }
 
       const variantIndexStat = fs.statSync(variantIndexFile);
-      generatedFiles.push({
-        relativePath: `${rend.name}/index.m3u8`,
-        absolutePath: variantIndexFile,
-        sizeBytes: variantIndexStat.size,
-        contentType: 'application/vnd.apple.mpegurl',
-      });
-      totalTranscodedBytes += BigInt(variantIndexStat.size);
-
       // Find all generated .ts segments
       const segFiles = fs
         .readdirSync(rendDir)
@@ -593,6 +585,13 @@ export class FfmpegService {
         });
         totalTranscodedBytes += BigInt(segStat.size);
       }
+      generatedFiles.push({
+        relativePath: `${rend.name}/index.m3u8`,
+        absolutePath: variantIndexFile,
+        sizeBytes: variantIndexStat.size,
+        contentType: 'application/vnd.apple.mpegurl',
+      });
+      totalTranscodedBytes += BigInt(variantIndexStat.size);
     }
 
     // Generate root master.m3u8 manifest

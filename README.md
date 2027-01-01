@@ -101,13 +101,16 @@ flowchart TD
     VideoService -->|"Dispatch after commit"| RedisQueue
     RedisQueue -->|"Dequeue Job"| TranscodeWorker
     TranscodeWorker -->|"Generate HLS (.m3u8 & .ts)"| LocalStorage
-    TranscodeWorker -.->|"Upload HLS Assets"| R2
+    TranscodeWorker -->|"Stage inventory and publish verified pointer"| NeonDB
+    TranscodeWorker -.->|"Segments, variants, master"| PrivateHLS[Private HLS origin]
 
     TelemetryService -->|"Buffered Pings"| RedisQueue
     RedisQueue -.->|"Batched Write"| NeonDB
 
-    EmbedPlayer -->|"HLS Stream / Range Requests"| LocalStorage
-    EmbedPlayer -.->|"Direct CDN Streaming"| R2
+    EmbedPlayer -->|"HLS and byte ranges"| Gateway[Publication gateway]
+    Gateway -->|"Check pointer and inventory"| NeonDB
+    Gateway -->|"Verify generation bytes"| PrivateHLS
+    EmbedPlayer -.->|"Legacy playback"| R2
     RedisService --- RedisVol
     APIService --- LocalStorage
     NeonDB -.- LocalDB
@@ -125,7 +128,7 @@ Experience Vedora's end-to-end video pipeline through recorded walkthroughs demo
 
 ### 2. Cloudflare R2 Storage Walkthrough
 - 🎥 **Video File**: [Watch Cloudflare R2 Walkthrough](docs/assets/demo/R2.mp4)
-- **Storage Architecture Highlights**: Demonstrates the physical Cloudflare R2 S3-compatible object storage layout. Shows the separation between the raw master ingestion zone (`raw/<videoId>.<ext>`) and the transcoded output directory structure (`videos/<videoId>/`), including the multivariant `master.m3u8` playlist, variant resolution folders (`360p/`, `480p/`, `720p/`, `1080p/`), rendition-specific `index.m3u8` playlists, and uniform 4-second MPEG-2 Transport Stream media chunks (`segment_000.ts`).
+- **Historical storage layout**. New outputs use [private generations](docs/decisions/ADR-024-artifact-publication.md). This recording demonstrates the physical Cloudflare R2 S3-compatible object storage layout. Shows the separation between the raw master ingestion zone (`raw/<videoId>.<ext>`) and the transcoded output directory structure (`videos/<videoId>/`), including the multivariant `master.m3u8` playlist, variant resolution folders (`360p/`, `480p/`, `720p/`, `1080p/`), rendition-specific `index.m3u8` playlists, and uniform 4-second MPEG-2 Transport Stream media chunks (`segment_000.ts`).
 
 ---
 
@@ -265,7 +268,7 @@ Once the backend is running (via Docker or Node), open the interactive Swagger U
 Run tests, typechecks, and builds across all workspaces:
 
 ```bash
-# 1. Backend unit & integration test suite
+# 1. Backend test suite (389 tests in 26 suites)
 cd services
 npm test
 
@@ -316,9 +319,10 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
 | **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. |
 | **[ADR-020](docs/decisions/ADR-020-dlq-operations.md)** | [Dead-letter review](docs/v2/transcode-dlq-runbook.md) | Leave `TRANSCODE_DLQ_PURGE_ENABLED` unset pending rollout approval. Only owners can request individual retries. |
-| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 76 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
+| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 84 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
 | **[ADR-022](docs/decisions/ADR-022-durable-evidence.md)** | [Upload and artifact evidence](docs/bug-fixes/BUG-027-claim-clock.md) | Migration 0009 supplies five tables for staged recovery work. |
 | **[ADR-023](docs/decisions/ADR-023-recoverable-uploads.md)** | [Recoverable uploads](docs/bug-fixes/BUG-028-recoverable-uploads.md) | Migration 0010 records completion receipts. Exact retries reconcile the pinned object before publication. |
+| **[ADR-024](docs/decisions/ADR-024-artifact-publication.md)** | [Verified HLS publication](docs/bug-fixes/BUG-029-artifact-publication.md) | Each execution stages a separate inventory. The gateway serves only the published generation and verifies its bytes. |
 | **[ADR-019](docs/decisions/ADR-019-retry-scheduling.md)** | Guarded retries | Leave `TRANSCODE_RETRY_ENABLED` unset pending rollout approval. [Owner retry](docs/api-docs/README.md) requires a usable source mapping. |
 
 ---
@@ -352,7 +356,9 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 
 To maintain complete technical transparency:
 1. **Storage Ingestion & Multi-Provider Architecture**:
-   New sessions use Cloudflare R2 when configured or local storage under `services/storage_local/`. Existing sessions stay pinned to their backend and bucket. Apply migrations through 0010 and expose `ETag` in bucket CORS before enabling uploads. See [rollout and recovery](docs/decisions/ADR-023-recoverable-uploads.md#deployment-and-incident-response).
+   New sessions use Cloudflare R2 when configured or local storage under `services/storage_local/`. Existing sessions stay pinned to their backend and bucket. Apply migrations through 0011 and expose `ETag` in bucket CORS before enabling uploads. See [rollout and recovery](docs/decisions/ADR-023-recoverable-uploads.md#deployment-and-incident-response).
+
+   For generation playback configure the backend `NEXT_PUBLIC_API_URL` including `/api/v1`. Local workers and readers need a shared persistent filesystem. R2 writers require a separate `R2_ARTIFACT_BUCKET`. Verify private access before setting `R2_ARTIFACT_BUCKET_PRIVATE=true`. Follow [the rollout checklist](docs/decisions/ADR-024-artifact-publication.md#deployment-and-rollback).
 2. **Real FFmpeg Transcoding Worker**:
    The background transcode worker executes real FFmpeg and FFprobe binary pipelines (probed stream topology, upscaling prevention, H.264/AAC encoding, and RFC 8216 HLS master and variant playlist generation with playable `.ts` segments). Full technical documentation and verification logs are maintained in [docs/FFmpeg/README.md](docs/FFmpeg/README.md). Dedicated distributed GPU fleets remain on the roadmap for multi-node deployments.
 3. **Deployment Hosting**:

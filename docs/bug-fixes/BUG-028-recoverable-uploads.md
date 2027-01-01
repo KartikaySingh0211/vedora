@@ -1,6 +1,6 @@
 # BUG-028 — Duplicate reservations and unverifiable upload completion
 
-2027-01-01 · A01–A06 · Videos, storage, SDK and CI · High · Resolved locally, acceptance pending
+2027-01-01 · A01–A06 · Videos, storage, SDK and CI · High · [Integrated in the goal branch](../v2/PROGRESS.md#goal-13-phase-b)
 
 [Finding register](../v2/plans/goal-1.3.md#finding-register) · [ADR-023 and rollback](../decisions/ADR-023-recoverable-uploads.md) · [Client recovery](../api-docs/README.md#recovering-an-upload) · [Gate history](../v2/PROGRESS.md#goal-13-phase-b)
 
