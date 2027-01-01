@@ -3,10 +3,11 @@ import {
   Query,
   Res,
   Req,
-  All,
+  Put,
   Get,
   Logger,
   Inject,
+  Optional,
 } from '@nestjs/common';
 import {
   ApiTags,
@@ -19,6 +20,14 @@ import {
   ApiConsumes,
   ApiProduces,
 } from '@nestjs/swagger';
+import { StorageService } from './storage.service';
+import {
+  canonicalRawKey,
+  isRawKey,
+  rawOrigin,
+  type RawOrigin,
+} from './raw-origin';
+import { receivePart } from './local-multipart';
 import type { Request, Response } from 'express';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -37,33 +46,39 @@ export class StorageController {
   constructor(
     @Inject(DRIZZLE_DB)
     private readonly db: DrizzleDb,
+    @Optional() private readonly storage?: StorageService,
   ) {}
 
-  @All('mock-upload')
+  @Put('mock-upload')
   @ApiOperation({
-    summary:
-      'Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode',
+    summary: 'Upload one part of a local multipart session',
     description:
-      'Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.',
+      'Checks the session and exact part length, then returns a SHA-256 ETag. Only identical retries are accepted.',
   })
-  @ApiConsumes('application/octet-stream', 'multipart/form-data')
+  @ApiConsumes('application/octet-stream')
+  @ApiQuery({
+    name: 'bucketId',
+    type: String,
+    required: true,
+    description: 'Bucket bound to the local upload',
+  })
   @ApiQuery({
     name: 'partNumber',
-    required: false,
+    required: true,
     description: '1-indexed chunk part number',
     example: '1',
   })
   @ApiQuery({
     name: 'uploadId',
-    required: false,
+    required: true,
     description: 'Multipart upload session ID',
-    example: 'upl_9f83a2bc4e61d852',
+    example: 'vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911',
   })
   @ApiQuery({
     name: 'key',
-    required: false,
+    required: true,
     description: 'Object storage key path',
-    example: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4',
+    example: 'raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4',
   })
   @ApiOkResponse({
     description: 'Chunk successfully saved and ETag generated',
@@ -76,50 +91,13 @@ export class StorageController {
     @Res() res: Response,
     @Req() req: Request,
   ) {
-    const partNum = partNumber || '1';
-    const uplId = uploadId || 'default';
-    const etag = `"mock-etag-${partNum}-${Date.now()}"`;
-
-    try {
-      const chunksDir = path.join(process.cwd(), 'storage_local', 'chunks');
-      if (!fs.existsSync(chunksDir)) {
-        fs.mkdirSync(chunksDir, { recursive: true });
-      }
-
-      const chunkPath = path.join(chunksDir, `${uplId}_part_${partNum}`);
-      const writeStream = fs.createWriteStream(chunkPath);
-
-      await new Promise<void>((resolve, reject) => {
-        req.pipe(writeStream);
-        writeStream.on('finish', () => resolve());
-        writeStream.on('error', reject);
-        req.on('error', reject);
-      });
-      this.logger.log(`Saved local upload chunk: ${uplId} part ${partNum}`);
-
-      // Record key to uploadId association in registry for assembly
-      if (key && uplId) {
-        try {
-          const regPath = path.join(chunksDir, 'registry.json');
-          let reg: Record<string, string> = {};
-          if (fs.existsSync(regPath)) {
-            reg = JSON.parse(fs.readFileSync(regPath, 'utf8')) as Record<
-              string,
-              string
-            >;
-          }
-          reg[key] = uplId;
-          reg[uplId] = key;
-          fs.writeFileSync(regPath, JSON.stringify(reg, null, 2));
-        } catch {
-          // Non-critical registry write
-        }
-      }
-    } catch (err: unknown) {
-      this.logger.warn(
-        `Failed writing local chunk ${partNum}: ${(err as Error).message}`,
-      );
-    }
+    const etag = await receivePart(
+      uploadId,
+      key,
+      req.query.bucketId,
+      partNumber,
+      req,
+    );
 
     // S3-compatible ETag response header
     res.setHeader('ETag', etag);
@@ -127,7 +105,7 @@ export class StorageController {
 
     return res.status(200).json({
       success: true,
-      partNumber: Number(partNum),
+      partNumber: Number(partNumber),
       uploadId,
       etag,
     });
@@ -145,11 +123,11 @@ export class StorageController {
     name: 'key',
     required: true,
     description: 'Storage key path of the video or manifest',
-    example: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4',
+    example: 'raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4',
   })
   @ApiHeader({
     name: 'range',
-    required: false,
+    required: true,
     description: 'HTTP byte range for video seeking (e.g. bytes=0-1048575)',
   })
   @ApiResponse({
@@ -163,7 +141,8 @@ export class StorageController {
   })
   @ApiResponse({
     status: 307,
-    description: 'Temporary redirect to demo video if local file is missing',
+    description:
+      'Temporary redirect to the configured R2 origin for a raw preview',
   })
   @ApiBadRequestResponse({
     description: 'Key query parameter missing',
@@ -187,10 +166,7 @@ export class StorageController {
     description:
       'Delivers HLS playlists and .ts segments with proper video/mp2t and application/vnd.apple.mpegurl MIME types for adaptive bitrate streaming.',
   })
-  async handleHlsStream(
-    @Req() req: Request,
-    @Res() res: Response,
-  ) {
+  async handleHlsStream(@Req() req: Request, @Res() res: Response) {
     const rawPath = req.path || req.url;
     const hlsIndex = rawPath.indexOf('/hls/');
     const key =
@@ -206,12 +182,15 @@ export class StorageController {
   /**
    * Internal helper to serve video, HLS manifest, or transport stream segment
    */
-  private async serveFileByKey(
-    key: string,
-    req: Request,
-    res: Response,
-  ) {
-    this.logger.log(`Handling stream request for key: ${key}`);
+  private async serveFileByKey(key: string, req: Request, res: Response) {
+    if (typeof key !== 'string' || (isRawKey(key) && !canonicalRawKey(key)))
+      return res.status(404).json({ error: 'Local object not found' });
+    let origin: RawOrigin | undefined;
+    try {
+      origin = await rawOrigin(this.db, key);
+    } catch {
+      return res.status(503).json({ error: 'Storage identity unavailable' });
+    }
 
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
@@ -219,6 +198,15 @@ export class StorageController {
 
     const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
     let filePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
+
+    if (
+      origin?.backend === 'r2' ||
+      (!origin && isRawKey(key) && !fs.existsSync(filePath))
+    ) {
+      const url = this.storage?.rawRedirect(key, origin);
+      if (url) return res.redirect(307, url);
+      return res.status(404).json({ error: 'Local object not found' });
+    }
 
     const isHls =
       key.endsWith('.m3u8') ||
@@ -241,7 +229,11 @@ export class StorageController {
             .where(eq(schema.videos.id, videoId))
             .limit(1);
 
-          if (videoRecord?.storage_key) {
+          if (
+            videoRecord?.storage_key &&
+            (await rawOrigin(this.db, videoRecord.storage_key))?.backend !==
+              'r2'
+          ) {
             const rawPath = path.join(
               objectsDir,
               videoRecord.storage_key.replace(/[/\\]/g, '_'),
@@ -250,10 +242,11 @@ export class StorageController {
               filePath = rawPath;
             }
           }
-        } catch (dbErr: unknown) {
-          this.logger.warn(
-            `Could not resolve video storage_key: ${(dbErr as Error).message}`,
-          );
+        } catch {
+          this.logger.warn('Could not resolve video storage identity');
+          return res
+            .status(503)
+            .json({ error: 'Storage identity unavailable' });
         }
       }
     }

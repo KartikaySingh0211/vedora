@@ -1,3 +1,4 @@
+import { upload_sessions } from '../../database/schema';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
 import * as cp from 'child_process';
@@ -133,7 +134,17 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
         ]),
       ),
       select: jest.fn().mockReturnThis(),
-      from: jest.fn().mockReturnThis(),
+      from: jest.fn().mockImplementation((table: unknown) => {
+        // Both synthetic raw files predate session binding. A video row
+        // cannot serve as evidence of an upload session.
+        if (table === upload_sessions) {
+          return {
+            where: jest.fn().mockReturnThis(),
+            limit: jest.fn().mockResolvedValue([]),
+          };
+        }
+        return mockDb;
+      }),
       limit: jest.fn().mockResolvedValue([
         {
           id: 'phase3-vid-001',

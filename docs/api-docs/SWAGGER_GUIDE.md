@@ -129,6 +129,7 @@ Click the green **Authorize 🔓** button located at the top right of the Swagge
 ### Step 3: Executing "Try it out" Requests
 
 #### Example 1: Direct-to-Cloud Upload Init (`POST /api/v1/videos/init`)
+Supply the optional `Idempotency-Key` once to repeat an identical initialization without another reservation. Never paste real upload IDs or signed URLs into a ticket. Follow the [recovery contract](README.md#recovering-an-upload) for retries and [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md) for error cases.
 1. Expand the `Videos` tag and click `POST /api/v1/videos/init`.
 2. Click **Try it out**.
 3. Notice that the request body is pre-populated with a realistic, production-tested JSON example:

@@ -1,6 +1,6 @@
 # Goal 1.3 — Crash recovery, idempotency and data consistency
 
-Revision 1 · 2026-12-31 · **Plan approved. Phase A authorized through publication and CI only.**
+Revision 1 · 2026-12-31 · **Plan approved. Phase A integrated. Phase B authorized through publication and CI only.**
 
 Code baseline [0e8a28a](https://github.com/KartikaySingh0211/vedora/commit/0e8a28ac2494c14b0f6a3d7294aa82b525ee4975), unchanged by [Goal 1.2 completion records](https://github.com/KartikaySingh0211/vedora/commit/5527e9f2afd12ee46ed0197c7a0650c8c3f9220f). A01 reviewed recovery and integrated two independent read-only audits of storage and database transitions. These are code findings and possible failure sequences. No production incident, live bucket inspection or crash experiment is claimed.
 
@@ -10,7 +10,7 @@ After a restart, determine what happened from durable evidence. Publish one veri
 
 ## Finding register
 
-Paths below start at `services/src`. V means `modules/videos/video.service.ts`, T means `modules/transcoder/transcoder.service.ts`, S means `infra/storage/storage.service.ts`. The audit opened all findings. Phase A supplies storage for C01 and C09. Their runtime corrections remain open. Phase letters identify the correction and its verification owner.
+Paths below start at `services/src`. V means `modules/videos/video.service.ts`, T means `modules/transcoder/transcoder.service.ts`, S means `infra/storage/storage.service.ts`. The audit opened all findings. Phase A supplies storage for C01 and C09. Phase B addresses C01–C03. The broader C09 work remains open. Phase letters identify the correction and its verification owner.
 
 | ID | Evidence, cause and consequence | Proposed correction |
 | --- | --- | --- |
@@ -49,13 +49,15 @@ All paths in the phases are relative to `services/src` unless prefixed with a re
 
 First. A02 owns `database/schema.ts`, new `modules/videos/upload-session.store.ts`, `modules/transcoder/artifact.store.ts`, `/services/drizzle/0009_upload_artifacts.sql` and matching generated services/drizzle/meta/_journal.json and services/drizzle/meta/0009_snapshot.json. Confirm migration number before coding. Add session uniqueness, versioned claims, generation inventory, counted membership and cleanup intents that survive video deletion. Index due claims and enforce one published generation per video. Keep old rows readable without fabricated receipts. A04 extends `/services/test/job-lifecycle.e2e-spec.ts`. Rehearse empty and populated 0008 upgrades, uniqueness races, rollback and cascade survival. Risk is destructive backfill. Roll back by disabling new writes and keeping additive schema.
 
-**Phase A evidence.** [ADR-022](../../decisions/ADR-022-durable-evidence.md) covers storage contracts and compatibility. [BUG-027](../../bug-fixes/BUG-027-claim-clock.md) records 13A-Q1 and the blocked-claim tests. A04 verified initial installation, populated upgrade and repeat migration, owner isolation, stale and competing claims, single publication, inventory rollback, membership and deletion survival. Both stores remain unwired. [Progress](../PROGRESS.md#goal-13-phase-a) records the base and handoffs.
+**Phase A evidence.** [ADR-022](../../decisions/ADR-022-durable-evidence.md) covers storage contracts and compatibility. [BUG-027](../../bug-fixes/BUG-027-claim-clock.md) records 13A-Q1 and the blocked-claim tests. A04 verified initial installation, populated upgrade and repeat migration, owner isolation, stale and competing claims, single publication, inventory rollback, membership and deletion survival. Both stores were unwired at Phase A. [Progress](../PROGRESS.md#goal-13-phase-a) records the base and handoffs.
 
 ### B — Recoverable upload initiation and completion (C01–C03)
 
 Depends on A. A02 owns V, session store, `modules/videos/video.controller.ts`, `modules/videos/dto/complete-video-upload.dto.ts`, S and `infra/storage/storage.controller.ts`. A01 owns `/sdks/vedora-sdk/src/client.ts` and `types.ts` in that directory. A04 owns corresponding service/controller specs, `/sdks/vedora-sdk/test/sdk.test.ts` and lifecycle suite. Freeze session parts before assembly. Require complete ordered parts, temporary output, checked close and atomic local rename before releasing chunks. Bind legacy uploads only with verifiable evidence. If provider creation succeeds before its ID is saved, inspect by unique object identity or isolate for operator reconciliation. Never guess or silently switch providers. After verified completion, update status, membership and dispatch intent together. Publish after commit.
 
 Test duplicate init and conflicting input, concurrent finalization, missing parts, disk failure, mismatched IDs and provider success followed by lost response or DB rollback. Require one reservation, one count and one logical dispatch. Test existing SDK calls and refreshed URLs. Risk is breaking in-flight clients. Pause new session admission and drain or reconcile pinned sessions with the compatible reader.
+
+**Phase B evidence.** [ADR-023](../../decisions/ADR-023-recoverable-uploads.md) records the selected recovery path and rollout limits. [BUG-028](../../bug-fixes/BUG-028-recoverable-uploads.md) maps C01–C03 and review findings to corrections and tests. The implementation adds 0010, pinned origin reads, route-specific body limits, browser header and ETag handling, regenerated API and SDK contracts and CI assertions. [Progress](../PROGRESS.md#goal-13-phase-b) records the integrated gates and owner boundaries. A01 owns the deferred object-key query-plan review. Live R2 compatibility requires release validation.
 
 ### C — Fenced publication and playback (C04–C06)
 
@@ -84,9 +86,11 @@ Depends on A–E. A04 owns `/services/test/job-lifecycle.e2e-spec.ts`, proposed 
 Run from repository root with isolated generated outputs and CI test settings.
 
 - U runs `npm --prefix services test -- --runInBand` with targeted specs for each phase.
-- I runs `npm --prefix services run test:e2e -- --runInBand --runTestsByPath test/job-lifecycle.e2e-spec.ts` with both disposable loopback URLs. Add the crash suite in F. Verify Jest report totals, no skips, TODOs or runtime errors. Update the workflow count contract alongside intentional additions, with A03 owning that change. The Phase A gate requires 68 passes. It preserves the original 60 including 41 Redis and nine Goal 1.2 E cases and adds eight Goal 1.3 A cases outside Redis.
+- I runs `npm --prefix services run test:e2e -- --runInBand --runTestsByPath test/job-lifecycle.e2e-spec.ts` with both disposable loopback URLs. Add the crash suite in F. Verify Jest report totals, no skips, TODOs or runtime errors. Update the workflow count contract alongside intentional additions, with A03 owning that change. Phase B requires 76 passes, adding eight Goal 1.3 B cases outside Redis and disjoint from A. The Phase A gate required 68 passes. It preserves the original 60 including 41 Redis and nine Goal 1.2 E cases and adds eight Goal 1.3 A cases outside Redis.
 - G runs `npm --prefix services run build`, `npm --prefix sdks/vedora-sdk run build`, `npm --prefix sdks/vedora-sdk test`, `npm --prefix apps/main-dashboard run build`, `npm --prefix apps/landing-page run lint`, `npm --prefix apps/landing-page run build` and `git diff --check`. Check generated OpenAPI and SDK compatibility when contracts change. Use disposable test credentials limited to isolated fixtures. Never connect test jobs to production or paid services.
 
 Baseline only. During Goal 1.2 documentation publication, 362 backend and 11 SDK tests passed, plus SDK and app builds and landing lint. Existing A-T1 diagnostics remain tracked. The [documentation push](https://github.com/KartikaySingh0211/vedora/actions/runs/52932666965) passed all five jobs. At audit time no proposed behavior had been implemented or verified.
 
 The owner authorized audit and planning on 2026-12-31 and subsequently approved revision 1 as recommended. Approval covers goal and Phase A branches, isolated worktrees, Phase A implementation, verification, commit, push and CI. Acceptance, merge, deployment and Phase B require separate approval. A01 created `feat/v2-1.3-crash-recovery` from verified `develop/v2` at 5527e9f and `phase/v2-1.3-a-durable-evidence` from that goal tip. Use one `phase/v2-1.3-{letter}-{description}` per approved phase with isolated concurrent writers. Record exact bases, paths, handoffs, finding resolutions, commands, CI links by SHA, approvals and remaining risk in [progress](../PROGRESS.md). Squash approved phases, preserve the goal merge commit and verify post-merge CI before approved cleanup. No publication, migration, rollout or deletion authority follows from plan review.
+
+The owner subsequently authorized Phase A integration and cleanup, followed by Phase B only through publication and CI. [Progress](../PROGRESS.md#goal-13-phase-b) records the handoffs and unresolved approval boundaries.

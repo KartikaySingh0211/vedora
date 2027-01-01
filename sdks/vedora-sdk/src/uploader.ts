@@ -106,7 +106,7 @@ export async function uploadFileDirectly(
         }
 
         const rawEtag = response.headers.get('etag');
-        etag = rawEtag ? rawEtag.replace(/"/g, '') : `etag_${part.partNumber}`;
+        etag = rawEtag?.replace(/^"|"$/g, '').trim() || '';
         break;
       } catch (err: unknown) {
         if (err instanceof VedoraError) {
@@ -139,9 +139,12 @@ export async function uploadFileDirectly(
       }
     }
 
+    if (!etag) {
+      throw new VedoraError('Missing part ETag. Check storage CORS exposure.', 'upload');
+    }
     completedParts.push({
       PartNumber: part.partNumber,
-      ETag: etag || `etag_${part.partNumber}`,
+      ETag: etag,
     });
 
     uploadedBytes += chunk.size;

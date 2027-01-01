@@ -3,11 +3,14 @@ import {
   Inject,
   NotFoundException,
   BadRequestException,
+  ConflictException,
+  HttpException,
   UnauthorizedException,
   ServiceUnavailableException,
   Logger,
   Optional,
 } from '@nestjs/common';
+import { createHash, randomUUID } from 'node:crypto';
 import { eq, and, desc, sql, inArray } from 'drizzle-orm';
 import { DRIZZLE_DB } from '../../database/database.module';
 import type { DrizzleDb } from '../../database/database.module';
@@ -19,7 +22,9 @@ import { CACHE_KEYS } from '../../common/cache-keys';
 import {
   StorageService,
   StorageInitiateResult,
+  type UploadTarget,
 } from '../../infra/storage/storage.service';
+import { partCount } from '../../infra/storage/multipart';
 import {
   calculateEstimatedTranscodedSize,
   getUserStorageCapBytes,
@@ -28,6 +33,49 @@ import {
 import { resolveDeadLetter } from '../transcoder/retry-store';
 import { dispatchId, nextAttempt } from '../transcoder/job-lifecycle';
 import { TranscoderService } from '../transcoder/transcoder.service';
+import {
+  bindUpload,
+  claimUpload,
+  closeUpload,
+  findSession,
+  recordMembership,
+  releaseCompletion,
+  renewCompletion,
+  reserveUpload,
+  type UploadSession,
+} from './upload-session.store';
+
+type Completion =
+  | { kind: 'done'; video: Video }
+  | { kind: 'verify'; target: UploadTarget; legacy: boolean }
+  | { kind: 'claimed'; target: UploadTarget; legacy: boolean; version: number };
+
+type Tx = Parameters<Parameters<DrizzleDb['transaction']>[0]>[0];
+
+function digest(value: string): string {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+function targetOf(session: UploadSession): UploadTarget {
+  return {
+    backend: session.backend,
+    bucket: session.bucket,
+    key: session.object_key,
+    size: Number(session.expected_size),
+  };
+}
+
+function assertMapping(video: Video, session: UploadSession): void {
+  if (
+    video.user_id !== session.user_id ||
+    video.id !== session.video_id ||
+    video.storage_key !== session.object_key ||
+    video.bucket_id !== session.bucket ||
+    video.size !== session.expected_size
+  ) {
+    throw new ConflictException('Video does not match its upload session');
+  }
+}
 
 export interface VideoResponse {
   id: string;
@@ -132,41 +180,123 @@ export class VideoService {
     return currentUsage;
   }
 
-  /**
-   * Initialize a video upload:
-   * 1. Acquire transaction advisory lock on user storage quota to prevent race conditions
-   * 2. Calculate active storage reservation and verify quota
-   * 3. Validate playlist relationship if specified
-   * 4. Request multipart upload configuration from Cloudflare R2 / local storage
-   * 5. Persist video record with status 'uploading'
-   */
+  // Drizzle errors can contain bound parameters including provider IDs.
+  // Never let a raw query error reach the HTTP exception logger.
+  private async uploadTransaction<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
+    try {
+      return await this.db.transaction(async (tx) => {
+        await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
+        return run(tx);
+      });
+    } catch (error) {
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException(
+        'Upload transaction unavailable. Retry later.',
+      );
+    }
+  }
+
+  private async lockVideo(
+    tx: Tx,
+    userId: string,
+    videoId: string,
+  ): Promise<Video> {
+    const [video] = await tx
+      .select()
+      .from(videos)
+      .where(and(eq(videos.id, videoId), eq(videos.user_id, userId)))
+      .for('update');
+    if (!video) throw new NotFoundException('Video not found or access denied');
+    return video;
+  }
+
   async initVideo(
     userId: string,
     dto: CreateVideoInitDto,
+    idempotencyKey?: string,
   ): Promise<VideoInitResponse> {
-    if (!userId) {
-      throw new UnauthorizedException('Authentication required');
+    if (!userId) throw new UnauthorizedException('Authentication required');
+    if (
+      idempotencyKey !== undefined &&
+      (typeof idempotencyKey !== 'string' ||
+        !/^[\x21-\x2b\x2d-\x7e]{1,255}$/.test(idempotencyKey))
+    ) {
+      throw new BadRequestException('Invalid Idempotency-Key');
     }
-
+    const keyDigest = idempotencyKey ? digest(idempotencyKey) : null;
+    // Reject unrepresentable inventories before committing a reservation.
+    partCount(dto.size);
     const rawSizeBytes = BigInt(dto.size);
-    const resolutions =
-      dto.resolutions && dto.resolutions.length > 0
-        ? dto.resolutions
-        : ['720p'];
+    const resolutions = dto.resolutions?.length ? dto.resolutions : ['720p'];
     const estimatedTranscodedSize = calculateEstimatedTranscodedSize(
       rawSizeBytes,
       resolutions,
     );
     const incomingReservation = rawSizeBytes + estimatedTranscodedSize;
     const userStorageCapBytes = getUserStorageCapBytes();
-
-    return await this.db.transaction(async (tx) => {
-      // 1. Transaction-level PostgreSQL advisory lock preventing concurrent quota races
+    // Explicit field order and defaults make the fingerprint independent of
+    // JSON object order and distinguish inputs that affect stored metadata.
+    const metadata = {
+      playlist_id: dto.playlistId?.toLowerCase() || null,
+      title: dto.title,
+      slug: dto.slug,
+      description: dto.description || null,
+      tags: dto.tags || [],
+      duration: dto.duration || 0,
+      resolutions,
+      generate_subtitles: dto.generateSubtitles ?? false,
+      include_watermark: dto.includeWatermark ?? false,
+    };
+    const fingerprint = digest(JSON.stringify({ ...metadata, size: dto.size }));
+    const intent = await this.uploadTransaction(async (tx) => {
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtext(${CACHE_KEYS.storageQuotaLock(userId)}))`,
       );
+      // Look up before charging quota. Closed and deleted sessions retain the
+      // key and cannot silently create a new reservation.
+      if (keyDigest) {
+        const session = await findSession(tx, userId, { keyDigest });
+        if (session) {
+          if (
+            session.fingerprint !== fingerprint ||
+            session.expected_size !== rawSizeBytes
+          ) {
+            throw new ConflictException(
+              'Idempotency-Key identifies a different upload',
+            );
+          }
+          if (session.closed_at || session.completion_digest) {
+            throw new ConflictException('Upload no longer accepts parts');
+          }
+          const [existing] = await tx
+            .select()
+            .from(videos)
+            .where(
+              and(
+                eq(videos.id, session.video_id),
+                eq(videos.user_id, userId),
+                eq(videos.status, 'uploading'),
+              ),
+            );
+          if (!existing)
+            throw new ConflictException('Upload no longer available');
+          assertMapping(existing, session);
+          if (!session.provider_upload_id) {
+            // Even after lease expiry an unrecorded create may have succeeded.
+            // Only operator reconciliation can safely recover that identity.
+            throw new ServiceUnavailableException(
+              'Upload initialization pending reconciliation',
+            );
+          }
+          return {
+            video: existing,
+            target: targetOf(session),
+            uploadId: session.provider_upload_id,
+          };
+        }
+      }
 
-      // 2. Query active storage for user
+      // Check active storage under the existing per-owner quota lock.
       const currentUsage = await this.calculateUserActiveStorageUsage(
         tx,
         userId,
@@ -177,16 +307,16 @@ export class VideoService {
         const incomingGb = (
           Number(incomingReservation) / Number(GIB_BYTES)
         ).toFixed(2);
-        const capGb = (
-          Number(userStorageCapBytes) / Number(GIB_BYTES)
-        ).toFixed(0);
+        const capGb = (Number(userStorageCapBytes) / Number(GIB_BYTES)).toFixed(
+          0,
+        );
 
         throw new BadRequestException(
           `Storage quota exceeded. Current active storage (${currentGb} GiB) plus incoming reservation (${incomingGb} GiB) exceeds storage capacity limit of ${capGb} GiB.`,
         );
       }
 
-      // 3. Verify playlist ownership if playlistId is provided
+      // Verify playlist ownership before reserving storage.
       if (dto.playlistId) {
         const [playlistRecord] = await tx
           .select()
@@ -202,218 +332,420 @@ export class VideoService {
         }
       }
 
-      // 4. Request multipart upload credentials from Cloudflare R2 / local storage
-      const bucketId = this.storageService.getDefaultBucketId();
-      const filename = `${dto.slug}.mp4`;
-      const duration =
-        dto.duration && dto.duration > 0
-          ? dto.duration
-          : Math.max(10, Math.round(dto.size / ((1.5 * 1024 * 1024) / 8)));
-
-      const uploadData = await this.storageService.initiateMultipartUpload(
-        bucketId,
-        filename,
-        dto.size,
-        duration,
-      );
-
-      // 5. Create video record with status 'uploading'
-      const [inserted] = await tx
+      const backend = this.storageService.isR2Enabled() ? 'r2' : 'local';
+      const target: UploadTarget = {
+        backend,
+        bucket: this.storageService.getDefaultBucketId(),
+        key: `raw/${backend}/${randomUUID()}.mp4`,
+        size: dto.size,
+      };
+      const [video] = await tx
         .insert(videos)
         .values({
+          ...metadata,
           user_id: userId,
-          playlist_id: dto.playlistId || null,
-          title: dto.title,
-          slug: dto.slug,
-          description: dto.description || null,
-          tags: dto.tags || [],
-          storage_key: uploadData.key,
-          bucket_id: bucketId,
+          storage_key: target.key,
+          bucket_id: target.bucket,
           size: rawSizeBytes,
           estimated_transcoded_size: estimatedTranscodedSize,
-          duration: dto.duration || 0,
           status: 'uploading',
-          resolutions,
-          generate_subtitles: dto.generateSubtitles ?? false,
-          include_watermark: dto.includeWatermark ?? false,
         })
         .returning();
 
-      return {
-        video: this.serializeVideo(inserted),
-        uploadData,
-        bucketId,
-      };
+      const reservation = await reserveUpload(tx, {
+        video_id: video.id,
+        user_id: userId,
+        key_digest: keyDigest,
+        fingerprint,
+        backend,
+        bucket: target.bucket,
+        object_key: target.key,
+        expected_size: rawSizeBytes,
+      });
+      if (reservation !== 'created')
+        throw new ConflictException('Upload reservation conflict');
+      const version = await claimUpload(tx, video.id, 0);
+      if (!version)
+        throw new ServiceUnavailableException('Upload reservation unavailable');
+      return { video, target, version };
+    });
+
+    const { video, target } = intent;
+    let uploadId = intent.uploadId;
+    if (intent.version !== undefined) {
+      const version = intent.version;
+      const created = await this.storageService.createUpload(target);
+      if (!created?.trim())
+        throw new ServiceUnavailableException('Upload identity unavailable');
+      await this.uploadTransaction(async (tx) => {
+        const current = await this.lockVideo(tx, userId, video.id);
+        if (
+          current.status !== 'uploading' ||
+          current.storage_key !== target.key ||
+          current.bucket_id !== target.bucket ||
+          current.size !== rawSizeBytes ||
+          !(await bindUpload(tx, video.id, version, created))
+        ) {
+          throw new ServiceUnavailableException(
+            'Upload initialization requires reconciliation',
+          );
+        }
+      });
+      uploadId = created;
+    }
+    if (!uploadId)
+      throw new ServiceUnavailableException('Upload identity unavailable');
+    const uploadData = await this.storageService.refreshUpload(
+      target,
+      uploadId,
+    );
+    // Signing may overlap with completion or deletion. Refuse to hand out
+    // credentials if the session was frozen in the meantime.
+    const active = await this.uploadTransaction(async (tx) => {
+      const current = await this.lockVideo(tx, userId, video.id);
+      const session = await findSession(tx, userId, { videoId: video.id });
+      if (
+        !session ||
+        session.closed_at ||
+        session.completion_digest ||
+        session.provider_upload_id !== uploadId ||
+        current.status !== 'uploading' ||
+        uploadData.uploadId !== uploadId ||
+        uploadData.key !== session.object_key
+      ) {
+        throw new ConflictException('Upload no longer accepts parts');
+      }
+      assertMapping(current, session);
+      return current;
+    });
+    return {
+      video: this.serializeVideo(active),
+      uploadData,
+      bucketId: target.bucket,
+    };
+  }
+
+  private async legacyTarget(
+    tx: Tx,
+    video: Video,
+    uploadId: string,
+  ): Promise<UploadTarget> {
+    const { bucket_id: bucket, storage_key: key } = video;
+    const local = uploadId.startsWith('vdr_upl_');
+    if (
+      !bucket ||
+      !key ||
+      !key.startsWith(`raw/${bucket}/`) ||
+      !/^\d+-[a-z0-9-]+\.mp4$/.test(key.slice(`raw/${bucket}/`.length)) ||
+      (local ? bucket !== 'vedora-local' : bucket === 'vedora-local')
+    ) {
+      throw new ConflictException(
+        'Legacy upload identity cannot be established',
+      );
+    }
+    // Old keys were timestamp-based. A provider receipt cannot disambiguate
+    // two different video rows pointing at the same object.
+    const owners = await tx
+      .select({ id: videos.id })
+      .from(videos)
+      .where(and(eq(videos.bucket_id, bucket), eq(videos.storage_key, key)))
+      .limit(2);
+    if (owners.length !== 1 || owners[0].id !== video.id) {
+      throw new ConflictException('Ambiguous legacy upload identity');
+    }
+    return {
+      backend: local ? 'local' : 'r2',
+      bucket,
+      key,
+      size: Number(video.size),
+    };
+  }
+
+  private async prepareCompletion(
+    userId: string,
+    dto: CompleteVideoUploadDto,
+    receipt: string,
+    verified?: UploadTarget,
+  ): Promise<Completion> {
+    return this.uploadTransaction<Completion>(async (tx) => {
+      const video = await this.lockVideo(tx, userId, dto.videoId);
+      if (
+        !video.bucket_id ||
+        !video.storage_key ||
+        video.storage_key !== dto.storageKey
+      ) {
+        throw new BadRequestException(
+          'Storage key does not match initialized upload',
+        );
+      }
+      if (dto.parts.length !== partCount(Number(video.size))) {
+        throw new BadRequestException('Expected every upload part');
+      }
+
+      const session = await findSession(tx, userId, { videoId: video.id });
+      if (session) {
+        assertMapping(video, session);
+        if (!session.provider_upload_id) {
+          throw new ServiceUnavailableException(
+            'Upload initialization pending reconciliation',
+          );
+        }
+        if (
+          session.provider_upload_id !== dto.uploadId ||
+          (session.completion_digest && session.completion_digest !== receipt)
+        ) {
+          throw new ConflictException(
+            'Completion conflicts with the bound upload',
+          );
+        }
+        if (
+          session.closed_at &&
+          session.completion_digest === receipt &&
+          video.status !== 'uploading'
+        ) {
+          return { kind: 'done', video };
+        }
+      }
+      if (
+        video.status !== 'uploading' ||
+        video.attempt !== 0 ||
+        session?.closed_at
+      ) {
+        throw new ConflictException(
+          'No matching completion receipt for this video',
+        );
+      }
+
+      const target = session
+        ? targetOf(session)
+        : await this.legacyTarget(tx, video, dto.uploadId);
+      const legacy = session?.legacy ?? true;
+      // Reject bad IDs, missing chunks and invalid ETags before freezing a
+      // receipt. Retries go straight to reconciliation because the provider
+      // may already have consumed the parts on a previous successful call.
+      if (!session?.completion_digest && !verified)
+        return { kind: 'verify', target, legacy };
+      if (
+        verified &&
+        (verified.key !== target.key ||
+          verified.backend !== target.backend ||
+          verified.size !== target.size ||
+          verified.bucket !== target.bucket)
+      ) {
+        throw new ConflictException(
+          'Upload target changed during verification',
+        );
+      }
+      if (!session) {
+        const result = await reserveUpload(tx, {
+          video_id: video.id,
+          user_id: userId,
+          key_digest: null,
+          fingerprint: digest(JSON.stringify(['legacy', video.id, target])),
+          backend: target.backend,
+          bucket: target.bucket,
+          object_key: target.key,
+          expected_size: video.size,
+          legacy: true,
+        });
+        if (result !== 'created')
+          throw new ConflictException('Legacy upload cannot be bound');
+      }
+      const version = await claimUpload(tx, video.id, session?.version ?? 0, {
+        uploadId: dto.uploadId,
+        digest: receipt,
+      });
+      if (!version)
+        throw new ServiceUnavailableException(
+          'Upload completion busy. Retry later.',
+        );
+      return { kind: 'claimed', target, legacy, version };
     });
   }
 
-  /**
-   * Confirm upload completion:
-   * 1. Validate video existence and ownership
-   * 2. Idempotent state transition (uploading -> uploaded)
-   * 3. Verify storage key consistency
-   * 4. Atomically increment playlist total_videos count
-   */
+  private async finalizeClaim(
+    claim: Extract<Completion, { kind: 'claimed' }>,
+    dto: CompleteVideoUploadDto,
+  ): Promise<void> {
+    // A multi-GiB assembly can outlast one lease. Renew only while still
+    // live, and always require the database fence again at publication.
+    let renewal: Promise<void> | undefined;
+    const timer = setInterval(() => {
+      if (renewal) return;
+      renewal = this.uploadTransaction((tx) =>
+        renewCompletion(tx, dto.videoId, claim.version),
+      )
+        .then((live) => {
+          if (!live) clearInterval(timer);
+        })
+        .catch(() => clearInterval(timer))
+        .finally(() => {
+          renewal = undefined;
+        });
+    }, 20000);
+    try {
+      await this.storageService.finalizeUpload(
+        claim.target,
+        dto.uploadId,
+        dto.parts,
+        claim.legacy,
+      );
+    } finally {
+      clearInterval(timer);
+      await renewal;
+    }
+  }
+
   async completeVideo(
     userId: string,
     dto: CompleteVideoUploadDto,
   ): Promise<VideoResponse> {
-    if (!userId) {
-      throw new UnauthorizedException('Authentication required');
+    if (!userId) throw new UnauthorizedException('Authentication required');
+    if (
+      typeof dto.uploadId !== 'string' ||
+      !dto.uploadId.trim() ||
+      !Array.isArray(dto.parts) ||
+      !dto.parts.length ||
+      dto.parts.some(
+        (part, index) =>
+          part?.PartNumber !== index + 1 ||
+          typeof part.ETag !== 'string' ||
+          !part.ETag.trim(),
+      )
+    ) {
+      throw new BadRequestException(
+        'Upload ID and ordered parts with nonempty ETags are required',
+      );
+    }
+    const receipt = digest(
+      JSON.stringify([
+        dto.duration,
+        dto.parts.map((part) => [part.PartNumber, part.ETag]),
+      ]),
+    );
+    let prepared = await this.prepareCompletion(userId, dto, receipt);
+    if (prepared.kind === 'verify') {
+      const { target, legacy } = prepared;
+      try {
+        await this.storageService.verifyUploadParts(
+          target,
+          dto.uploadId,
+          dto.parts,
+          legacy,
+        );
+      } catch (error) {
+        // A concurrent winner may have consumed the provider inventory
+        // during preflight. Only a previously frozen receipt can supersede
+        // this error. Never bind evidence that just failed verification.
+        prepared = await this.prepareCompletion(userId, dto, receipt);
+        if (prepared.kind === 'verify') {
+          if (error instanceof HttpException) throw error;
+          throw new ServiceUnavailableException(
+            'Storage verification unavailable',
+          );
+        }
+      }
+      if (prepared.kind === 'verify') {
+        prepared = await this.prepareCompletion(userId, dto, receipt, target);
+      }
+    }
+    if (prepared.kind === 'done') return this.serializeVideo(prepared.video);
+    if (prepared.kind !== 'claimed')
+      throw new ServiceUnavailableException('Upload claim unavailable');
+    const { version } = prepared;
+    let updatedVideo: Video;
+    try {
+      await this.finalizeClaim(prepared, dto);
+      updatedVideo = await this.uploadTransaction(async (tx) => {
+        const current = await this.lockVideo(tx, userId, dto.videoId);
+        const session = await findSession(tx, userId, { videoId: dto.videoId });
+        if (
+          !session ||
+          session.completion_digest !== receipt ||
+          session.provider_upload_id !== dto.uploadId ||
+          session.object_key !== dto.storageKey
+        ) {
+          throw new ConflictException(
+            'Upload identity changed during completion',
+          );
+        }
+        assertMapping(current, session);
+        const [updated] = await tx
+          .update(videos)
+          .set({
+            status: 'uploaded',
+            enqueue_state: 'pending',
+            attempt: 1,
+            cycle_attempt: 1,
+            duration: dto.duration || current.duration,
+            updated_at: sql`clock_timestamp()`,
+          })
+          .where(
+            and(
+              eq(videos.id, dto.videoId),
+              eq(videos.user_id, userId),
+              eq(videos.status, 'uploading'),
+              eq(videos.attempt, 0),
+            ),
+          )
+          .returning();
+        if (!updated)
+          throw new ConflictException('Upload is no longer pending');
+        if (
+          updated.playlist_id &&
+          (await recordMembership(tx, updated.id, updated.playlist_id))
+        ) {
+          await tx
+            .update(playlist)
+            .set({
+              total_videos: sql`${playlist.total_videos} + 1`,
+            })
+            .where(eq(playlist.id, updated.playlist_id));
+        }
+        // Last mutation: waiting for playlist or session locks can consume a lease.
+        if (!(await closeUpload(tx, updated.id, version))) {
+          throw new ServiceUnavailableException(
+            'Upload claim expired. Retry completion.',
+          );
+        }
+        return updated;
+      });
+    } catch (error) {
+      // A new claim can reconcile immediately. If release itself fails, the
+      // database lease expires without ever forgetting the frozen receipt.
+      await this.uploadTransaction((tx) =>
+        releaseCompletion(tx, dto.videoId, version),
+      ).catch(() =>
+        this.logger.warn('Upload lease release deferred to expiry'),
+      );
+      if (error instanceof HttpException) throw error;
+      throw new ServiceUnavailableException(
+        'Storage verification unavailable. Retry completion.',
+      );
     }
 
-    const result = await this.db.transaction(async (tx) => {
-      // Serialize contenders before the provider call. The second request sees
-      // the committed row or gets a retryable timeout rather than double counting.
-      await tx.execute(sql`SET LOCAL lock_timeout = '5s'`);
-      const [videoRecord] = await tx
-        .select()
-        .from(videos)
-        .where(and(eq(videos.id, dto.videoId), eq(videos.user_id, userId)))
-        .for('update')
-        .catch((error: unknown) => {
-          // Drizzle can wrap the PostgreSQL lock timeout as the cause.
-          const pg = error as { code?: string; cause?: { code?: string } };
-          if (pg?.code === '55P03' || pg?.cause?.code === '55P03') {
-            throw new ServiceUnavailableException(
-              'Upload completion busy. Retry later.',
-            );
-          }
-          throw error;
-        });
-      // Do not impose the admission timeout on accounting after the provider call.
-      await tx.execute(sql`SET LOCAL lock_timeout = DEFAULT`);
-
-      if (!videoRecord) {
-        throw new NotFoundException('Video not found or access denied');
-      }
-
-      // 2. Idempotent check: if already completed, return without double-counting
-      if (
-        videoRecord.status === 'uploaded' ||
-        videoRecord.status === 'processing' ||
-        videoRecord.status === 'ready'
-      ) {
-        return {
-          updatedVideo: videoRecord,
-          serialized: this.serializeVideo(videoRecord),
-          alreadyCompleted: true,
-        };
-      }
-
-      if (videoRecord.status !== 'uploading') {
-        throw new BadRequestException(
-          `Video cannot be marked complete from status '${videoRecord.status}'`,
-        );
-      }
-
-      // 3. Verify storage key matches initialized record
-      if (
-        videoRecord.storage_key &&
-        videoRecord.storage_key !== dto.storageKey
-      ) {
-        throw new BadRequestException(
-          'Supplied storage key does not match initialized upload key',
-        );
-      }
-
-      // 4. Validate multipart parts and notify storage provider
-      if (videoRecord.bucket_id && videoRecord.storage_key) {
-        if (dto.parts && dto.parts.length > 0) {
-          const seenPartNumbers = new Set<number>();
-          for (const p of dto.parts) {
-            if (!p || typeof p.PartNumber !== 'number' || p.PartNumber < 1) {
-              throw new BadRequestException(
-                `Invalid part number ${p?.PartNumber}: part numbers must be positive integers`,
-              );
-            }
-            if (!p.ETag || typeof p.ETag !== 'string' || !p.ETag.trim()) {
-              throw new BadRequestException(
-                `Missing or empty ETag for part number ${p.PartNumber}`,
-              );
-            }
-            if (seenPartNumbers.has(p.PartNumber)) {
-              throw new BadRequestException(
-                `Duplicate part number detected: ${p.PartNumber}`,
-              );
-            }
-            seenPartNumbers.add(p.PartNumber);
-          }
-        }
-
-        await this.storageService.completeMultipartUpload(
-          videoRecord.bucket_id,
-          dto.uploadId || 'vdr_obj_verified',
-          dto.uploadId || 'vdr_upl_verified',
-          dto.storageKey,
-          dto.parts || [],
-        );
-      }
-
-      // 5. Update video status and duration
-      const [updatedVideo] = await tx
-        .update(videos)
-        .set({
-          status: 'uploaded',
-          enqueue_state: 'pending',
-          attempt: 1,
-          cycle_attempt: 1,
-          duration: dto.duration || videoRecord.duration,
-          storage_key: dto.storageKey,
-          updated_at: new Date(),
-        })
-        .where(
-          and(
-            eq(videos.id, dto.videoId),
-            eq(videos.user_id, userId),
-            eq(videos.status, 'uploading'),
-            eq(videos.attempt, 0),
-          ),
-        )
-        .returning();
-
-      if (!updatedVideo) {
-        throw new BadRequestException('Upload is no longer pending');
-      }
-
-      // 6. Atomically increment playlist video count if assigned to a playlist
-      if (videoRecord.playlist_id) {
-        await tx
-          .update(playlist)
-          .set({
-            total_videos: sql`${playlist.total_videos} + 1`,
-          })
-          .where(eq(playlist.id, videoRecord.playlist_id));
-      }
-
-      const serialized = this.serializeVideo(updatedVideo);
-      return { updatedVideo, serialized };
-    });
-
-    // 7. Enqueue asynchronous transcoding job AFTER database transaction commits
-    if (this.transcoderService && !result.alreadyCompleted) {
+    // Only the committed winner publishes. The sweeper owns lost delivery.
+    if (this.transcoderService) {
       this.transcoderService
         .enqueueTranscodeJob({
-          jobId: dispatchId(result.updatedVideo.id, result.updatedVideo.attempt),
-          videoId: result.updatedVideo.id,
-          userId: result.updatedVideo.user_id,
-          storageKey: result.updatedVideo.storage_key || dto.storageKey,
-          bucketId: result.updatedVideo.bucket_id || undefined,
-          resolutions: result.updatedVideo.resolutions || ['720p'],
-          title: result.updatedVideo.title,
-          slug: result.updatedVideo.slug,
-          duration: result.updatedVideo.duration,
-          attempt: result.updatedVideo.attempt,
+          jobId: dispatchId(updatedVideo.id, updatedVideo.attempt),
+          videoId: updatedVideo.id,
+          userId: updatedVideo.user_id,
+          storageKey: updatedVideo.storage_key || dto.storageKey,
+          bucketId: updatedVideo.bucket_id || undefined,
+          resolutions: updatedVideo.resolutions || ['720p'],
+          title: updatedVideo.title,
+          slug: updatedVideo.slug,
+          duration: updatedVideo.duration,
+          attempt: updatedVideo.attempt,
         })
-        .catch((err: unknown) => {
-          const msg = err instanceof Error ? err.message : String(err);
+        .catch(() =>
           this.logger.warn(
-            `Failed to enqueue transcode job for video ${result.updatedVideo.id}: ${msg}. Video remains in 'pending' enqueue_state for sweeper reconciliation.`,
-          );
-        });
+            `Dispatch pending for video ${updatedVideo.id}. Sweeper will reconcile.`,
+          ),
+        );
     }
-
-    return result.serialized;
+    return this.serializeVideo(updatedVideo);
   }
 
   /**
@@ -469,7 +801,9 @@ export class VideoService {
         .returning();
 
       if (!reserved) {
-        throw new BadRequestException('Failed attempt already retried or changed');
+        throw new BadRequestException(
+          'Failed attempt already retried or changed',
+        );
       }
       if (!reserved.storage_key?.trim()) {
         throw new BadRequestException('Video source is unavailable for retry');

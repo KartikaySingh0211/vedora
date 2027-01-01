@@ -126,17 +126,17 @@ Defined in [`services/src/modules/playlist/dto/`](services/src/modules/playlist/
 
 [Retry storage](../decisions/ADR-018-retry-storage.md) is internal. Video responses expose no retry deadline, dead-letter history or quarantine digest. [Guarded scheduling](../decisions/ADR-019-retry-scheduling.md) reuses the uploaded state while waiting. [Quarantine and retention](../decisions/ADR-020-dlq-operations.md) use internal tables only. Malformed deliveries have no attributed video or replay payload.
 
-Defined in [`services/src/modules/videos/dto/`](services/src/modules/videos/dto/).
+Defined in [`services/src/modules/videos/dto/`](../../services/src/modules/videos/dto/).
 
 ### `CreateVideoInitDto`
-Request body for `POST /api/v1/videos/init`.
+Request body for `POST /api/v1/videos/init` (100 KiB JSON). The optional [Idempotency-Key header](README.md#recovering-an-upload) stays outside the body. Session digests, versions and claims are internal.
 
 | Field | Type | Required | Constraints | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `title` | `string` | Yes | 1-255 chars | Video display title |
 | `slug` | `string` | Yes | Regex: `^[a-z0-9]+(?:-[a-z0-9]+)*$` | URL-safe slug |
 | `size` | `number` | Yes | Positive integer (> 0 bytes) | Raw input file size |
-| `duration` | `number` | Yes | Positive number (> 0 seconds) | Video duration in seconds |
+| `duration` | `number` | No | Nonnegative integer seconds | Video duration in seconds |
 | `resolutions` | `string[]` | No | Enum: `['360p', '480p', '720p', '1080p']` | Maximum quality ceiling for adaptive HLS ladder (e.g. `'720p'` generates 360p + 480p + 720p) |
 | `playlistId` | `string` | No | Valid UUID | Optional playlist attachment |
 | `description` | `string` | No | Max: 2000 chars | Video description |
@@ -145,15 +145,15 @@ Request body for `POST /api/v1/videos/init`.
 | `includeWatermark` | `boolean` | No | Default: `false` | Custom watermark toggle |
 
 ### `CompleteVideoUploadDto`
-Request body for `POST /api/v1/videos/complete`. Lock admission timeout returns 503 with `ErrorResponseDto`. Recheck status before retrying. See [BUG-019](../bug-fixes/BUG-019-job-cycle.md).
+The completion JSON limit is 2 MiB. A mismatched receipt conflicts even after success. Persist the exact request for retries. See [ADR-023](../decisions/ADR-023-recoverable-uploads.md) and [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md).
 
 | Field | Type | Required | Description |
 | :--- | :--- | :--- | :--- |
 | `videoId` | `string` (UUID) | Yes | Identifier returned by `init` |
 | `storageKey` | `string` | Yes | Storage key returned by `init` |
-| `duration` | `number` | Yes | Final verified video duration in seconds |
+| `duration` | `number` | Yes | Integer seconds from 0 to 2147483647. Zero retains the prior estimate. |
 | `uploadId` | `string` | Yes | Multipart upload session ID |
-| `parts` | `CompletedPartDto[]` | Yes | List of uploaded parts with ETags |
+| `parts` | `CompletedPartDto[]` | Yes | Exactly `ceil(size / 5242880)` entries up to 10,000. Each has integer `PartNumber` from 1 without gaps and the original `ETag` (64 lowercase hex digits locally, 32 on R2, optionally quoted). |
 
 ### `VideoResponseDto`
 Catalog record for video entity:
@@ -176,17 +176,17 @@ Catalog record for video entity:
 
 ## 6. Storage & Multipart Models
 
-Defined in [`services/src/infra/storage/dto/storage-upload-response.dto.ts`](services/src/infra/storage/dto/storage-upload-response.dto.ts).
+Defined in [`services/src/infra/storage/dto/storage-upload-response.dto.ts`](../../services/src/infra/storage/dto/storage-upload-response.dto.ts).
 
 ### `StorageUploadResponseDto`
-Response for multipart chunk uploads (`ALL /api/v1/storage/mock-upload`).
+`PUT /api/v1/storage/mock-upload` requires the exact `bucketId`, `key`, `uploadId` and one-based `partNumber` from the URL. The local SHA-256 ETag appears in the header and response body.
 
 | Field | Type | Description | Example |
 | :--- | :--- | :--- | :--- |
 | `success` | `boolean` | Upload success confirmation | `true` |
 | `partNumber` | `number` | 1-based sequential part index | `1` |
-| `uploadId` | `string` | Multipart upload session ID | `'upl_9f83a2bc4e61d852'` |
-| `etag` | `string` | S3-compatible chunk ETag identifier | `'"mock-etag-1-1730000000000"'` |
+| `uploadId` | `string` | Multipart upload session ID | `'vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911'` |
+| `etag` | `string` | S3-compatible chunk ETag identifier | `'"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"'` |
 
 ---
 

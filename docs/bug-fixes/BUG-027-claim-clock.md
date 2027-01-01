@@ -1,6 +1,6 @@
 # BUG-027 — Waiting for a row lock shortened evidence leases
 
-2026-12-31 · Backend / PostgreSQL · High · Resolved in the Phase A candidate, acceptance pending. Finding 13A-Q1.
+2026-12-31 · Backend / PostgreSQL · High · Resolved in [Phase A](../v2/PROGRESS.md#goal-13-phase-a) and integrated. Finding 13A-Q1.
 
 ## 1. Symptoms and sanitized evidence
 

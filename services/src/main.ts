@@ -4,6 +4,7 @@ import { ValidationPipe, VersioningType } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
 import helmet from 'helmet';
+import { uploadCompletionJson } from './modules/videos/upload-completion-json';
 import { AllExceptionsFilter } from './utils/all-exceptions.filter';
 
 async function bootstrap() {
@@ -71,9 +72,16 @@ async function bootstrap() {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'x-api-key'],
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'x-api-key',
+      'Idempotency-Key',
+    ],
     exposedHeaders: ['ETag'],
   });
+
+  app.use(uploadCompletionJson);
 
   // Swagger Documentation
   const swaggerConfig = new DocumentBuilder()

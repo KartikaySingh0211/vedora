@@ -34,7 +34,8 @@ This directory serves as the centralized, immutable engineering ledger for all b
 | [BUG-024](./BUG-024-retry-scheduling.md) | 2026-12-30 | Backend / Transcoder, videos and Redis | High | Guarded retry deadlines, source validation and terminal evidence | Phase C integrated |
 | [BUG-025](./BUG-025-dlq-operations.md) | 2026-12-30 | Backend / Transcoder and Redis | High | Malformed processing copies, removal error disclosure and retention | Resolved |
 | [BUG-026](./BUG-026-lifecycle-ci.md) | 2026-12-31 | CI / Transcoder | High | Lifecycle coverage could be absent from a passing build | Phase E integrated |
-| [BUG-027](./BUG-027-claim-clock.md) | 2026-12-31 | Backend / PostgreSQL | High | Row-lock waits shortened upload and cleanup leases | Verified locally, acceptance pending |
+| [BUG-027](./BUG-027-claim-clock.md) | 2026-12-31 | Backend / PostgreSQL | High | Row-lock waits shortened upload and cleanup leases | Phase A integrated |
+| [BUG-028](./BUG-028-recoverable-uploads.md) | 2027-01-01 | Videos, storage, SDK and CI | High | Duplicate reservations, uncertain completion and raw source identity | Resolved locally, acceptance pending |
 
 ---
 

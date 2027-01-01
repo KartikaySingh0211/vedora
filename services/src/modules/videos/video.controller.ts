@@ -7,6 +7,7 @@ import {
   Param,
   Query,
   UseGuards,
+  BadRequestException,
   Req,
   HttpCode,
   HttpStatus,
@@ -16,7 +17,8 @@ import {
   ApiBadRequestResponse,
   ApiBearerAuth,
   ApiCreatedResponse,
-  ApiForbiddenResponse,
+  ApiConflictResponse,
+  ApiHeader,
   ApiNotFoundResponse,
   ApiOkResponse,
   ApiOperation,
@@ -30,8 +32,10 @@ import {
 } from '@nestjs/swagger';
 import { DualAuthGuard } from '../../guards/dual-auth.guard';
 import { CurrentUser } from '../../guards/current-user.decorator';
-import { UploadVideoGuard } from '../../guards/upload-video.guard';
-import type { UploadVideoRequest } from '../../guards/upload-video.guard';
+import {
+  UploadVideoGuard,
+  type UploadVideoRequest,
+} from '../../guards/upload-video.guard';
 import {
   VideoService,
   VideoResponse,
@@ -69,6 +73,22 @@ export class VideoController {
     description:
       'Creates a pending video record, acquires an atomic PostgreSQL advisory quota lock, reserves storage allowance (raw size + estimated transcoding overhead), and returns multipart presigned upload URLs.',
   })
+  @ApiHeader({
+    name: 'Idempotency-Key',
+    description:
+      'Optional owner-scoped retry key. Use 1–255 visible ASCII characters excluding commas. Repeat the same initialization request to refresh part URLs before completion begins.',
+    required: false,
+  })
+  @ApiConflictResponse({
+    description:
+      'The key identifies another request or the session can no longer accept parts.',
+    type: ErrorResponseDto,
+  })
+  @ApiServiceUnavailableResponse({
+    description:
+      'Upload initialization is pending or requires reconciliation. Retry with the same key.',
+    type: ErrorResponseDto,
+  })
   @ApiCreatedResponse({
     description:
       'Video record created and upload session initialized with presigned part URLs',
@@ -83,16 +103,19 @@ export class VideoController {
     type: ErrorResponseDto,
   })
   @ApiPayloadTooLargeResponse({
-    description:
-      'Video file size exceeds maximum single file ingestion limit',
+    description: 'Video file size exceeds maximum single file ingestion limit',
     type: ErrorResponseDto,
   })
   async initVideo(
     @CurrentUser('id') userId: string,
-    @Req() req: UploadVideoRequest,
     @Body() dto: CreateVideoInitDto,
+    @Req() request: UploadVideoRequest,
   ): Promise<VideoInitResponse> {
-    return await this.videoService.initVideo(userId, dto);
+    const keys = request.headersDistinct['idempotency-key'];
+    if (keys && keys.length !== 1) {
+      throw new BadRequestException('Supply Idempotency-Key only once');
+    }
+    return await this.videoService.initVideo(userId, dto, keys?.[0]);
   }
 
   /**
@@ -107,8 +130,13 @@ export class VideoController {
       'Completes multipart upload session, marks video status as "uploaded", and automatically enqueues background HLS transcoding job.',
   })
   @ApiOkResponse({
-    description: 'Video upload confirmed. Background dispatch may still be pending.',
+    description:
+      'Video upload confirmed. Background dispatch may still be pending.',
     type: VideoResponseDto,
+  })
+  @ApiPayloadTooLargeResponse({
+    description: 'Upload completion JSON exceeds the 2 MiB limit.',
+    type: ErrorResponseDto,
   })
   @ApiBadRequestResponse({
     description: 'Invalid upload completion payload or missing parts',
@@ -122,8 +150,14 @@ export class VideoController {
     description: 'Video not found or not owned by authenticated user',
     type: ErrorResponseDto,
   })
+  @ApiConflictResponse({
+    description:
+      'Session identity or completion evidence conflicts with the recorded upload.',
+    type: ErrorResponseDto,
+  })
   @ApiServiceUnavailableResponse({
-    description: 'Another transaction holds the video lock. Retry completion later.',
+    description:
+      'Upload is busy or verification is unavailable. Retry with identical completion evidence.',
     type: ErrorResponseDto,
   })
   async completeVideo(
@@ -219,7 +253,8 @@ export class VideoController {
     type: VideoResponseDto,
   })
   @ApiBadRequestResponse({
-    description: 'Video is not failed, the observed attempt changed or no new identity is available',
+    description:
+      'Video is not failed, the observed attempt changed or no new identity is available',
     type: ErrorResponseDto,
   })
   @ApiNotFoundResponse({

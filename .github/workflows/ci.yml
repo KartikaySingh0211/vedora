@@ -118,16 +118,18 @@ jobs:
           }
 
           // Update these counts alongside intentional changes to the suite.
-          const expected = { total: 68, redis: 41, phaseE: 9, goal13A: 8 };
+          const expected = { total: 76, redis: 41, phaseE: 9, goal13A: 8, goal13B: 8 };
           const cases = report.testResults[0].assertionResults;
           const redis = cases.filter(test => test.ancestorTitles.includes('handoff recovery with disposable Redis'));
           const phaseE = redis.filter(test => test.ancestorTitles.includes('Goal 1.2 E'));
           const goal13A = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 A'));
+          const goal13B = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 B'));
           assert.ok(goal13A.every(test => !redis.includes(test)));
+          assert.ok(goal13B.every(test => !redis.includes(test) && !goal13A.includes(test)));
           assert.equal(report.numTotalTests, expected.total);
           assert.equal(report.numPassedTests, expected.total);
           assert.ok(cases.every(test => test.status === 'passed'));
-          const actual = { total: cases.length, redis: redis.length, phaseE: phaseE.length, goal13A: goal13A.length };
+          const actual = { total: cases.length, redis: redis.length, phaseE: phaseE.length, goal13A: goal13A.length, goal13B: goal13B.length };
           assert.deepEqual(actual, expected);
           console.log('Verified lifecycle cases', actual);
           NODE

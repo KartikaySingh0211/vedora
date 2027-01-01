@@ -30,8 +30,8 @@ export interface CompleteUploadInput {
   videoId: string;
   storageKey: string;
   duration?: number;
-  uploadId?: string;
-  parts?: CompletedPart[];
+  uploadId: string;
+  parts: CompletedPart[];
 }
 
 export interface VideoRecord {
@@ -82,6 +82,8 @@ export interface CompletedPart {
 }
 
 export interface UploadOptions {
+  /** Reuse only for identical initialization requests by the same owner. */
+  idempotencyKey?: string;
   onProgress?: (progress: UploadProgress) => void;
   signal?: AbortSignal;
   maxRetries?: number;

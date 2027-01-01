@@ -230,17 +230,18 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
 
 > 🎥 **Walkthrough Evidence**: Direct-to-cloud upload execution, non-blocking sidebar transfer telemetry, and adaptive playback are demonstrated in the **[Application Walkthrough Video](../assets/demo/main-walkthrough.mp4)**. The underlying storage hierarchy is inspected in the **[Cloudflare R2 Storage Walkthrough Video](../assets/demo/R2.mp4)**.
 
+#### Recovering an upload
+
+1. Persist a fresh opaque key with the exact initialization metadata before the first request. Send one optional `Idempotency-Key` header containing 1–255 visible ASCII characters excluding commas and spaces. The SDK accepts `client.videos.init(metadata, { idempotencyKey })` and `client.videos.upload(file, metadata, { idempotencyKey })`. Omitting it preserves independent calls. Use the same owner, key and identical metadata to recover an uncertain initialization or refresh URLs before completion. Keep array order stable.
+2. PUT each part to its returned URL. R2 URLs expire after one hour. Configure storage CORS to expose `ETag` to the browser. The SDK fails if it cannot read a real tag. Save the video ID, key, upload ID, duration and ordered tags securely before submitting completion. Never log credentials, signed URLs or upload identifiers.
+3. For recovery across process restarts, use the separate initialization and completion calls. After a lost completion response, call `client.videos.complete(savedRequest)` with the same evidence, including the same tag quoting. The SDK supplies zero if duration is omitted. A frozen or closed upload cannot be reopened by repeating initialization. The convenience uploader does not persist a recovery journal.
+
+[ADR-023](../decisions/ADR-023-recoverable-uploads.md) covers legacy evidence, unknown creation and rollout. [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md) lists failure tests.
+
 #### `POST /api/v1/videos/init`
 - **Summary**: Authorize and initialize a direct-to-cloud upload.
-- **Behavior**:
-  1. Acquires atomic PostgreSQL advisory lock on storage quota key.
-  2. Reserves storage allowance: $\text{Raw Size} + 1.5 \times \text{Raw Size (Transcoding overhead)}$.
-  3. Verifies file size against technical safeguards:
-     - **Single-File Safeguard**: 10 GiB maximum per file
-     - **Storage Capacity Cap**: 500 GiB per-user storage capacity default (`MAX_USER_STORAGE_CAP_BYTES`)
-     - **Open Encoding Ceiling**: 1080p open to all users with strict no-upscaling guards
-  4. Returns presigned S3-compatible multipart chunk upload URLs.
-- **Request Body**: [`CreateVideoInitDto`](services/src/modules/videos/dto/create-video-init.dto.ts)
+- The service checks the optional owner-scoped key under the quota lock before charging raw size plus estimated rendition bytes. It commits a new video and session before initiating storage. The default single-file limit is 10 GiB and default per-user capacity is 500 GiB. The provider inventory cannot exceed 10,000 parts.
+- **Request Body**: [`CreateVideoInitDto`](../../services/src/modules/videos/dto/create-video-init.dto.ts)
   ```json
   {
     "title": "Vedora Direct Upload Tutorial",
@@ -255,7 +256,7 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
     "includeWatermark": false
   }
   ```
-- **Response**: `201 Created` — [`VideoInitResponseDto`](services/src/modules/videos/dto/video-response.dto.ts#L175-L196)
+- **Response** — `201 Created` [VideoInitResponseDto](../../services/src/modules/videos/dto/video-response.dto.ts). This example shows only the first of 20 local URLs.
   ```json
   {
     "video": {
@@ -266,8 +267,8 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
       "slug": "vedora-direct-upload-tutorial",
       "description": "In-depth demonstration of multipart upload pipeline and HLS transcode ladder",
       "tags": ["tutorial", "streaming", "hls"],
-      "storageKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-      "bucketId": "00000000-0000-0000-0000-000000000001",
+      "storageKey": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4",
+      "bucketId": "vedora-local",
       "size": 104857600,
       "estimatedTranscodedSize": 157286400,
       "transcodedSize": null,
@@ -282,44 +283,46 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
       "updatedAt": "2026-10-27T12:00:00.000Z"
     },
     "uploadData": {
-      "objectId": "obj_1234567890abcdef",
-      "key": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-      "uploadId": "upl_9f83a2bc4e61d852",
+      "objectId": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911",
+      "key": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4",
+      "uploadId": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911",
       "partSize": 5242880,
       "parts": [
         {
           "partNumber": 1,
-          "url": "http://localhost:8080/api/v1/storage/mock-upload?partNumber=1&uploadId=upl_9f83a2bc4e61d852&key=videos%2F3fa85f64-5717-4562-b3fc-2c963f66afa6%2Fraw.mp4"
+          "url": "http://localhost:8080/api/v1/storage/mock-upload?bucketId=vedora-local&key=raw%2Flocal%2F3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4&partNumber=1&uploadId=vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911"
         }
       ]
     },
-    "bucketId": "00000000-0000-0000-0000-000000000001"
+    "bucketId": "vedora-local"
   }
   ```
 - **Errors**:
   - `400 Bad Request`: Validation failure on slug, size, or title, file size exceeding single-file safeguard limit (10 GiB), or storage quota exceeded (active storage + incoming reservation exceeds user capacity limit).
   - `401 Unauthorized`: Missing or invalid token.
-  - `413 Payload Too Large`: Documented in OpenAPI specification for payloads exceeding single upload limit.
+  - `409 Conflict` covers different inputs for the same key or a session no longer accepting parts.
+  - `413 Payload Too Large` applies to initialization JSON above 100 KiB.
+  - `503 Service Unavailable` can indicate an outstanding or uncertain creation. Retry with the same key and escalate persistent uncertainty for reconciliation.
 
 #### `POST /api/v1/videos/complete`
 - **Summary**: Confirm upload completion and trigger background transcoding.
-- **Request Body**: [`CompleteVideoUploadDto`](services/src/modules/videos/dto/complete-video-upload.dto.ts)
+- This one-part example illustrates [CompleteVideoUploadDto](../../services/src/modules/videos/dto/complete-video-upload.dto.ts). Use the original file's entire ordered inventory.
   ```json
   {
     "videoId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-    "storageKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
+    "storageKey": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4",
     "duration": 120,
-    "uploadId": "upl_9f83a2bc4e61d852",
+    "uploadId": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911",
     "parts": [
       {
         "PartNumber": 1,
-        "ETag": "\"mock-etag-1-1730000000000\""
+        "ETag": "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
       }
     ]
   }
   ```
-- **200 OK** returns the video after completion. Dispatch starts asynchronously after commit. Repeating completion for an uploaded, processing or ready video returns its current state without repeating storage or playlist accounting.
-- **503 Service Unavailable** means this request timed out waiting for the video row lock. Refresh status and retry completion later with backoff. The five-second limit covers lock acquisition only. A concurrent request may still be finalizing storage.
+- **200** returns the video after verified storage and the database commit. An exact replay returns its current state without a second count or dispatch. The sample shows one part. A 100 MiB video requires all 20 entries.
+- **400** indicates malformed input. **409** indicates conflicting identity, evidence or state. **413** indicates JSON above 2 MiB. **503** can indicate contention, an expired claim or unavailable verification. Back off and replay the exact original completion request. Never infer success from a timeout.
 
 #### `POST /api/v1/videos/:id/retry`
 
@@ -346,25 +349,21 @@ The owner may retry a failed video. A 200 response returns the reserved video wi
 
 ### 5. Storage & Chunk Streaming (`/api/v1/storage`)
 
-#### `ALL /api/v1/storage/mock-upload`
-- **Summary**: Resilient multipart chunk upload receiver for local development or fallback mode.
-- **Query Parameters**:
-  - `partNumber`: sequential part index (e.g. `1`)
-  - `uploadId`: session upload ID (e.g. `upl_9f83a2bc4e61d852`)
-  - `key`: storage key (e.g. `videos/vid-1/raw.mp4`)
-- **Headers Returned**: `ETag: "mock-etag-1-1730000000000"`
-- **Response**: `200 OK` — [`StorageUploadResponseDto`](services/src/infra/storage/dto/storage-upload-response.dto.ts)
+#### `PUT /api/v1/storage/mock-upload`
+- Send the exact binary chunk as `application/octet-stream` to the supplied local URL. It includes mandatory `bucketId` (vedora-local), `key`, `uploadId` and one-based `partNumber` query parameters. Each part is 5 MiB except the final remainder. Identical retries are allowed until sealing. A different body cannot replace a stored part.
+- **Headers Returned**: `ETag: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"`
+- **Response**: `200 OK` — [`StorageUploadResponseDto`](../../services/src/infra/storage/dto/storage-upload-response.dto.ts)
   ```json
   {
     "success": true,
     "partNumber": 1,
-    "uploadId": "upl_9f83a2bc4e61d852",
-    "etag": "\"mock-etag-1-1730000000000\""
+    "uploadId": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911",
+    "etag": "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
   }
   ```
 
 #### `GET /api/v1/storage/stream`
-- **Summary**: Streams video file or HLS manifest. Supports seeking via standard HTTP `Range` headers.
+- Bound local objects support byte ranges. A bound remote raw preview may return `307 Temporary Redirect` to the configured HTTPS origin. Never use a local shadow when the remote bucket changes.
 - **Query Parameter**: `key` (required storage key path, e.g. `videos/vid-1/master.m3u8` or raw mp4).
 - **Request Header**: `Range: bytes=0-1048575` (optional)
 - **Responses**:

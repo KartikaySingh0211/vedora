@@ -74,7 +74,7 @@ async function uploadFileDirectly(file, uploadData, options) {
                     throw new Error(`HTTP error ${response.status}: ${response.statusText}`);
                 }
                 const rawEtag = response.headers.get('etag');
-                etag = rawEtag ? rawEtag.replace(/"/g, '') : `etag_${part.partNumber}`;
+                etag = rawEtag?.replace(/^"|"$/g, '').trim() || '';
                 break;
             }
             catch (err) {
@@ -96,9 +96,12 @@ async function uploadFileDirectly(file, uploadData, options) {
                 await new Promise((resolve) => setTimeout(resolve, delayMs));
             }
         }
+        if (!etag) {
+            throw new types_1.VedoraError('Missing part ETag. Check storage CORS exposure.', 'upload');
+        }
         completedParts.push({
             PartNumber: part.partNumber,
-            ETag: etag || `etag_${part.partNumber}`,
+            ETag: etag,
         });
         uploadedBytes += chunk.size;
         // Safe telemetry calculations

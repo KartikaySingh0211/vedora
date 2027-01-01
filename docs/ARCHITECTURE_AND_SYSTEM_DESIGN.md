@@ -279,43 +279,51 @@ sequenceDiagram
     participant Queue as Background Upload Queue (Sidebar)
     participant API as Vedora Backend API (/api/v1)
     participant R2 as Cloudflare R2 (S3-Compatible Endpoint)
+    participant DB as PostgreSQL
     participant Worker as Transcoder Worker (FFmpeg)
 
     Browser->>Browser: User selects video file & quality ceiling (e.g. 720p)
     Browser->>Queue: Enqueue upload & redirect user to /my-videos
-    Queue->>API: POST /api/v1/videos/init (size, quality ceiling, metadata)
-    API->>API: Advisory Lock, Technical Safeguard Check & R2 Multipart Initiation
-    API-->>Queue: Return { videoId, uploadId, key, parts: [presignedUrls] }
-
-    loop For Each 5MB-10MB Chunk
-        Queue->>R2: HTTP PUT chunk directly to Presigned URL
-        R2-->>Queue: 200 OK (ETag header)
-        Queue->>Queue: Update transfer speed (MB/s), ETA (s), & progress %
+    Queue->>API: POST /videos/init with optional Idempotency-Key
+    API->>DB: Lock owner quota and check fingerprint
+    alt New intent
+        API->>DB: Commit video, target and reservation
+        API->>R2: Create once with unique key
+        API->>DB: Bind ID under live version
+    else Exact replay with open bound session
+        DB-->>API: Existing video and provider target
     end
-
-    Queue->>API: POST /api/v1/videos/complete (videoId, parts with ETags)
-    API->>API: Lock owned video row for update
-    alt Admission timeout after 5 seconds
-        API-->>Queue: 503 retry later
-    else Already uploaded, processing or ready
+    Note over API,DB: Conflict returns 409. Unknown creation returns 503 and stops here.
+    API-->>Queue: Video and refreshed part URLs
+    loop Each 5 MiB part or final remainder
+        Queue->>R2: PUT bytes
+        R2-->>Queue: ETag
+    end
+    Queue->>API: POST /videos/complete with IDs, key, duration and ordered tags
+    API->>DB: Check ownership, exact identity and receipt
+    alt Matching closed receipt
         API-->>Queue: 200 current video
-    else Valid uploading record
-        API->>R2: CompleteMultipartUploadCommand
-        API->>API: Commit uploaded/pending at 1/1 and count playlist once
-        API->>API: Start asynchronous dispatch after commit
+    else Valid open upload
+        API->>R2: Preflight parts before first binding
+        API->>DB: Commit completion digest and claim
+        API->>R2: Verify existing object or complete and verify
+        API->>DB: Commit uploaded, membership, pending dispatch and fenced closure
+        API->>API: Start dispatch after commit
         API-->>Queue: 200 uploaded
     end
-
+    Note over API,Worker: Only a new committed intent starts dispatch
     Worker->>Worker: Dequeue transcode job & probe media metadata
     Worker->>Worker: Expand quality ceiling to Adaptive Ladder (No-Upscaling)
     Worker->>Worker: Transcode H.264/AAC variants & generate master.m3u8
     Worker->>R2: Upload master.m3u8, index.m3u8 files, & .ts segments
     Worker->>API: Transition status to 'ready' with resolutions array
 ```
+[ADR-023](decisions/ADR-023-recoverable-uploads.md) and [BUG-028](bug-fixes/BUG-028-recoverable-uploads.md) describe reconciliation. For local uploads the API replaces R2 with session-bound PUTs, immutable files, sealed assembly and verified atomic promotion. New local keys use `raw/local/<uuid>.mp4`. Raw readers resolve the persisted backend and bucket. A bound remote preview may redirect to its configured HTTPS origin. [API recovery instructions](api-docs/README.md#recovering-an-upload) cover ambiguous responses.
+
 
 ### 6.1 Atomic Storage Quota Enforcement
 
-Vedora guarantees that concurrent upload requests cannot exceed the configurable per-user storage capacity default (500 GiB, controlled via `MAX_USER_STORAGE_CAP_BYTES`). To eliminate race conditions where multiple parallel uploads simultaneously pass validation before any writes commit, `VideoService.initVideo` executes within a PostgreSQL transaction guarded by an advisory transaction lock:
+`VideoService.initVideo` serializes each owner's quota decision under a PostgreSQL advisory transaction lock. The default cap is 500 GiB (`MAX_USER_STORAGE_CAP_BYTES`). Both example amounts include raw bytes and the rendition estimate. A replay with the same key and inputs reuses its reservation.
 
 ```mermaid
 sequenceDiagram
@@ -339,18 +347,18 @@ sequenceDiagram
         Note over DB: Tx B BLOCKS waiting for Tx A to commit/rollback
     end
 
-    VideoService->>DB: (Tx A) SELECT SUM(raw_size + transcoded_size) FROM video WHERE user_id = userId
+    VideoService->>DB: (Tx A) Compute active usage with reserved rendition estimates
     DB-->>VideoService: (Tx A) Current usage = 495 GiB
     Note over VideoService: Tx A: 495 GiB + 5 GiB = 500 GiB <= 500 GiB (Approved)
-    VideoService->>DB: (Tx A) INSERT INTO video (status: 'uploading', raw_size: 5 GiB)
+    VideoService->>DB: (Tx A) Insert uploading video and claimed session
     VideoService->>DB: (Tx A) COMMIT
-    Note over DB: Tx A commits; Lock released to Tx B
+    Note over DB: Lock released before external creation
 
-    VideoService->>DB: (Tx B) SELECT SUM(raw_size + transcoded_size) FROM video WHERE user_id = userId
+    VideoService->>DB: (Tx B) Recompute active usage including the committed reservation
     DB-->>VideoService: (Tx B) Current usage = 500 GiB (includes Tx A reservation)
     Note over VideoService: Tx B: 500 GiB + 8 GiB = 508 GiB > 500 GiB (Quota Exceeded!)
     VideoService->>DB: (Tx B) ROLLBACK
-    VideoService-->>ClientB: 400 Bad Request ('Storage quota exceeded. Used: 500.00 GiB, Limit: 500.00 GiB')
+    VideoService-->>ClientB: 400 Storage quota exceeded
 ```
 
 ### Telemetry Calculation Engine
@@ -369,7 +377,7 @@ Vedora maintains clean architectural isolation between raw master video uploads 
 ```text
 cloudflare-r2-bucket/
 ├── raw/
-│   └── <videoId>.<ext>                 # Raw master video uploaded directly via presigned URLs
+│   └── r2/<uuid>.mp4                   # Unique object per new R2 upload session
 └── videos/
     └── <videoId>/
         ├── master.m3u8                 # RFC 8216 multivariant master playlist
@@ -431,7 +439,7 @@ This diagram shows the enabled path. With the default setting, the worker retain
 
 ### Goal 1.3 A — Durable evidence
 
-[ADR-022](decisions/ADR-022-durable-evidence.md) defines five additive tables in migration 0009. This diagram describes storage relationships only. Existing workers, upload routes and deletion handlers do not yet write these records.
+[ADR-022](decisions/ADR-022-durable-evidence.md) defines five additive tables in migration 0009. Migration 0010 adds completion evidence and a legacy marker. Phase B writes upload sessions and membership. The remaining artifact and cleanup stores await integration.
 
 ```mermaid
 flowchart LR
@@ -443,7 +451,7 @@ flowchart LR
     K[Backend, bucket and key] -->|One open intent| C[Cleanup intents]
 ```
 
-The session, generation and intent keep the video ID after deletion. The inventory remains attached to its generation. Only one generation can be marked published per video. Publication, counting and object removal each require a later guarded caller. [BUG-027](bug-fixes/BUG-027-claim-clock.md) explains why both upload and cleanup leases start after row-lock acquisition.
+The session, generation and intent retain video identity after deletion. Upload completion now commits membership and its playlist increment under the session fence. Generation publication and deletion still need separate guarded callers. [BUG-027](bug-fixes/BUG-027-claim-clock.md) explains the database clock rule.
 
 **Lifecycle verification**. [ADR-021](decisions/ADR-021-lifecycle-ci.md) isolates the test path from deployed queues. [BUG-026](bug-fixes/BUG-026-lifecycle-ci.md) ties R08 to the report assertions. A passing job supplies verification evidence. [Activation](v2/transcode-dlq-runbook.md#rollout-checks) requires separate approval.
 
