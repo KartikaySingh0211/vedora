@@ -1,4 +1,6 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable, Inject, Logger } from '@nestjs/common';
+import { DRIZZLE_DB, type DrizzleDb } from '../../database/database.module';
+import { rawOrigin, isRawKey, type RawOrigin } from './raw-origin';
 import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -6,12 +8,29 @@ import {
   S3Client,
   CreateMultipartUploadCommand,
   UploadPartCommand,
-  CompleteMultipartUploadCommand,
   PutObjectCommand,
   GetObjectCommand,
   DeleteObjectCommand,
 } from '@aws-sdk/client-s3';
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
+
+import {
+  PART_SIZE,
+  partCount,
+  partDigests,
+  mismatch,
+  unavailable,
+  type UploadTarget,
+} from './multipart';
+import {
+  createLocal,
+  finishLocal,
+  verifyLocalTarget,
+  verifyLocalParts,
+  withLocalStorage,
+} from './local-multipart';
+import { finishR2, targetDigest, verifyR2Parts, withR2 } from './r2-multipart';
+export { PART_SIZE as UPLOAD_PART_SIZE, type UploadTarget } from './multipart';
 
 export type StorageFailureReason =
   | 'timeout'
@@ -99,14 +118,19 @@ export class StorageService {
 
   // Cloudflare R2 S3-Compatible Driver
   private readonly s3Client?: S3Client;
+  private readonly partSigner?: S3Client;
   private readonly r2BucketName?: string;
   private readonly r2PublicUrl?: string;
 
-  constructor(private readonly configService: ConfigService) {
+  constructor(
+    private readonly configService: ConfigService,
+    @Inject(DRIZZLE_DB) private readonly db?: DrizzleDb,
+  ) {
     // Cloudflare R2 configuration
     const accountId = this.configService.get<string>('r2.accountId');
     const accessKeyId = this.configService.get<string>('r2.accessKeyId');
-    const secretAccessKey = this.configService.get<string>('r2.secretAccessKey');
+    const secretAccessKey =
+      this.configService.get<string>('r2.secretAccessKey');
     const bucketName = this.configService.get<string>('r2.bucketName');
     this.r2PublicUrl = this.configService.get<string>('r2.publicUrl');
 
@@ -118,13 +142,21 @@ export class StorageService {
       !accessKeyId.includes('placeholder')
     ) {
       this.r2BucketName = bucketName;
-      this.s3Client = new S3Client({
+      const options = {
         region: 'auto',
         endpoint: `https://${accountId}.r2.cloudflarestorage.com`,
         credentials: {
           accessKeyId,
           secretAccessKey,
         },
+      };
+      this.s3Client = new S3Client(options);
+      // Presigning has no body. An automatic checksum here signs an empty
+      // payload and causes valid client PUTs to fail. Other transfers retain
+      // the SDK's default checksum policy.
+      this.partSigner = new S3Client({
+        ...options,
+        requestChecksumCalculation: 'WHEN_REQUIRED',
       });
       this.logger.log(
         `Cloudflare R2 storage driver initialized for bucket: ${bucketName}`,
@@ -144,237 +176,133 @@ export class StorageService {
     return this.r2BucketName || 'vedora-local';
   }
 
-  /**
-   * Request multipart upload authorization.
-   * Primary: Cloudflare R2 presigned URLs.
-   * Fallback: Resilient local storage mock upload.
-   */
-  async initiateMultipartUpload(
-    bucketId: string,
-    filename: string,
-    size: number,
-    duration = 0,
+  private provider(target: UploadTarget) {
+    if (
+      !this.s3Client ||
+      target.backend !== 'r2' ||
+      target.bucket !== this.r2BucketName
+    )
+      unavailable();
+    return this.s3Client;
+  }
+
+  async createUpload(target: UploadTarget): Promise<string> {
+    partCount(target.size);
+    if (target.backend === 'local')
+      return withLocalStorage(() => createLocal(target));
+    return withR2(async () => {
+      const create = new CreateMultipartUploadCommand({
+        Bucket: target.bucket,
+        Key: target.key,
+        ContentType: 'video/mp4',
+        Metadata: { 'vedora-target': targetDigest(target) },
+      });
+      // A second wire attempt can allocate another ID for the same key.
+      // Restrict this command only, preserving managed retries for transfers.
+      let sent = false;
+      create.middlewareStack.add(
+        (next) => (args) => {
+          if (sent) unavailable();
+          sent = true;
+          return next(args);
+        },
+        {
+          step: 'finalizeRequest',
+          priority: 'low',
+          name: 'singleCreateAttempt',
+        },
+      );
+      const created = await this.provider(target).send(create);
+      if (
+        !created.UploadId ||
+        (created.Key !== undefined && created.Key !== target.key) ||
+        (created.Bucket !== undefined && created.Bucket !== target.bucket)
+      )
+        unavailable();
+      return created.UploadId;
+    });
+  }
+
+  async refreshUpload(
+    target: UploadTarget,
+    uploadId: string,
   ): Promise<StorageInitiateResult> {
-    const targetBucket = bucketId || this.getDefaultBucketId();
-
-    // 1. Cloudflare R2 S3-Compatible Multipart Ingestion
-    if (this.isR2Enabled()) {
-      try {
-        const bucket = this.r2BucketName!;
-        const key = `raw/${bucket}/${Date.now()}-${filename}`;
-        const createCmd = new CreateMultipartUploadCommand({
-          Bucket: bucket,
-          Key: key,
-          ContentType: 'video/mp4',
+    if (!uploadId) mismatch();
+    const count = partCount(target.size);
+    const parts: StoragePart[] = [];
+    if (target.backend === 'local') {
+      await withLocalStorage(() => verifyLocalTarget(target, uploadId));
+      const api = this.apiBase();
+      for (let partNumber = 1; partNumber <= count; partNumber++) {
+        const query = new URLSearchParams({
+          bucketId: target.bucket,
+          key: target.key,
+          partNumber: String(partNumber),
+          uploadId,
         });
-        const createRes = await this.s3Client!.send(createCmd);
-        const uploadId = createRes.UploadId;
-
-        if (uploadId) {
-          const partSize = 5 * 1024 * 1024; // 5MB standard chunk
-          const totalParts = Math.max(1, Math.ceil(size / partSize));
-          const parts: StoragePart[] = [];
-
-          for (let i = 1; i <= totalParts; i++) {
-            const uploadPartCmd = new UploadPartCommand({
-              Bucket: bucket,
-              Key: key,
-              UploadId: uploadId,
-              PartNumber: i,
-            });
-            const presignedUrl = await getSignedUrl(this.s3Client!, uploadPartCmd, {
-              expiresIn: 3600,
-            });
-            parts.push({
-              partNumber: i,
-              url: presignedUrl,
-            });
-          }
-
-          this.logger.log(
-            `Initiated Cloudflare R2 multipart upload for key ${key} (${parts.length} parts)`,
-          );
-
-          return {
-            objectId: uploadId,
-            key,
-            uploadId,
-            partSize,
-            parts,
-          };
-        }
-      } catch (r2Err: unknown) {
-        this.logger.warn(
-          `Cloudflare R2 initiate failed: ${(r2Err as Error).message}. Falling back to resilient local storage.`,
+        parts.push({
+          partNumber,
+          url: api + '/storage/mock-upload?' + query.toString(),
+        });
+      }
+    } else {
+      this.provider(target);
+      const client = this.partSigner;
+      if (!client) unavailable();
+      for (let partNumber = 1; partNumber <= count; partNumber++) {
+        const command = new UploadPartCommand({
+          Bucket: target.bucket,
+          Key: target.key,
+          UploadId: uploadId,
+          PartNumber: partNumber,
+        });
+        const url = await withR2(() =>
+          getSignedUrl(client, command, { expiresIn: 3600 }),
         );
+        parts.push({ partNumber, url });
       }
     }
-
-    // 2. Resilient development/offline local multipart upload configuration
-    const partSize = 5 * 1024 * 1024; // 5MB standard chunk
-    const totalParts = Math.max(1, Math.ceil(size / partSize));
-    const objectId = `vdr_obj_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    const uploadId = `vdr_upl_${Date.now()}_${Math.random().toString(36).substring(2, 9)}`;
-    const key = `raw/${targetBucket}/${Date.now()}-${filename}`;
-
-    const apiBase =
-      this.configService.get<string>('app.apiUrl') ||
-      'http://localhost:8080/api/v1';
-
-    const parts: StoragePart[] = [];
-    for (let i = 1; i <= totalParts; i++) {
-      parts.push({
-        partNumber: i,
-        url: `${apiBase}/storage/mock-upload?bucketId=${targetBucket}&key=${encodeURIComponent(key)}&partNumber=${i}&uploadId=${uploadId}`,
-      });
-    }
-
     return {
-      objectId,
-      key,
+      key: target.key,
+      objectId: uploadId,
       uploadId,
-      partSize,
+      partSize: PART_SIZE,
       parts,
     };
   }
 
-  /**
-   * Complete multipart upload with storage provider
-   */
-  async completeMultipartUpload(
-    bucketId: string,
-    objectId: string,
+  async verifyUploadParts(
+    target: UploadTarget,
     uploadId: string,
-    key: string,
-    parts: CompletedPart[] = [],
-  ): Promise<{ success: boolean; key: string }> {
-    // 1. If Cloudflare R2 is enabled, complete S3 multipart upload
-    if (this.isR2Enabled()) {
-      try {
-        const completeCmd = new CompleteMultipartUploadCommand({
-          Bucket: this.r2BucketName!,
-          Key: key,
-          UploadId: uploadId,
-          MultipartUpload: {
-            Parts: parts.map((p) => ({
-              PartNumber: p.PartNumber,
-              ETag: p.ETag.startsWith('"') ? p.ETag : `"${p.ETag}"`,
-            })),
-          },
-        });
-        await this.s3Client!.send(completeCmd);
-        this.logger.log(`Completed Cloudflare R2 multipart upload for key ${key}`);
-        return { success: true, key };
-      } catch (r2Err: unknown) {
-        const msg = r2Err instanceof Error ? r2Err.message : String(r2Err);
-        this.logger.error(
-          `Cloudflare R2 complete multipart failed for key ${key}: ${msg}`,
-        );
-        throw new Error(`Cloudflare R2 multipart completion failed: ${msg}`);
-      }
-    }
-
-    // 2. Assemble local uploaded chunks if available (local fallback & dev mode)
-    try {
-      const chunksDir = path.join(process.cwd(), 'storage_local', 'chunks');
-      const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
-      if (!fs.existsSync(objectsDir)) {
-        fs.mkdirSync(objectsDir, { recursive: true });
-      }
-
-      const targetPath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
-
-      // Resolve effective uploadId from registry if available
-      let effectiveUploadId = uploadId;
-      try {
-        const regPath = path.join(chunksDir, 'registry.json');
-        if (fs.existsSync(regPath)) {
-          const reg = JSON.parse(fs.readFileSync(regPath, 'utf8')) as Record<
-            string,
-            string
-          >;
-          if (reg[key]) effectiveUploadId = reg[key];
-        }
-      } catch {
-        // Registry read is optional
-      }
-
-      // Identify all chunk files for this upload
-      const chunkFiles: { path: string; partNumber: number }[] = [];
-
-      if (parts && parts.length > 0) {
-        for (const p of parts) {
-          const cp = path.join(
-            chunksDir,
-            `${effectiveUploadId}_part_${p.PartNumber}`,
-          );
-          if (fs.existsSync(cp)) {
-            chunkFiles.push({ path: cp, partNumber: p.PartNumber });
-          }
-        }
-      }
-
-      // If parts array did not find files, search chunksDir for matching prefixes or key timestamp
-      if (chunkFiles.length === 0 && fs.existsSync(chunksDir)) {
-        const allFiles = fs.readdirSync(chunksDir);
-        const keyTimestampMatch = key.match(/(\d{10,})/);
-        const timestamp = keyTimestampMatch ? keyTimestampMatch[1] : null;
-
-        const candidateFiles = allFiles.filter((f) => {
-          if (!f.includes('_part_')) return false;
-          if (
-            effectiveUploadId &&
-            effectiveUploadId !== 'vdr_upl_verified' &&
-            effectiveUploadId !== 'omc_upl_verified' &&
-            f.startsWith(effectiveUploadId)
-          ) {
-            return true;
-          }
-          if (timestamp && f.includes(timestamp)) {
-            return true;
-          }
-          return false;
-        });
-
-        for (const f of candidateFiles) {
-          const match = f.match(/_part_(\d+)$/);
-          if (match) {
-            chunkFiles.push({
-              path: path.join(chunksDir, f),
-              partNumber: parseInt(match[1], 10),
-            });
-          }
-        }
-      }
-
-      if (chunkFiles.length > 0) {
-        chunkFiles.sort((a, b) => a.partNumber - b.partNumber);
-        const outStream = fs.createWriteStream(targetPath);
-        for (const c of chunkFiles) {
-          const chunkData = fs.readFileSync(c.path);
-          outStream.write(chunkData);
-          try {
-            fs.unlinkSync(c.path);
-          } catch {
-            // Ignore non-fatal chunk cleanup failures
-          }
-        }
-        await new Promise<void>((resolve, reject) => {
-          outStream.on('finish', () => resolve());
-          outStream.on('error', (err) => reject(err));
-          outStream.end();
-        });
-        this.logger.log(
-          `Assembled uploaded local video file at ${targetPath} (${chunkFiles.length} chunks)`,
-        );
-      }
-    } catch (localErr: unknown) {
-      this.logger.warn(
-        `Local assembly for ${key}: ${(localErr as Error).message}`,
+    parts: CompletedPart[],
+    legacy = false,
+  ): Promise<void> {
+    if (!uploadId) mismatch();
+    const digests = partDigests(target, parts);
+    if (target.backend === 'local')
+      return withLocalStorage(() =>
+        verifyLocalParts(target, uploadId, digests, legacy),
       );
-    }
+    return withR2(() =>
+      verifyR2Parts(this.provider(target), target, uploadId, digests),
+    );
+  }
 
-    return { success: true, key };
+  async finalizeUpload(
+    target: UploadTarget,
+    uploadId: string,
+    parts: CompletedPart[],
+    legacy = false,
+  ): Promise<void> {
+    if (!uploadId) mismatch();
+    const digests = partDigests(target, parts);
+    if (target.backend === 'local')
+      return withLocalStorage(() =>
+        finishLocal(target, uploadId, digests, legacy),
+      );
+    return withR2(() =>
+      finishR2(this.provider(target), target, uploadId, digests, legacy),
+    );
   }
 
   /**
@@ -419,6 +347,22 @@ export class StorageService {
     return { success: true, key };
   }
 
+  private async readOrigin(key: string) {
+    let origin: RawOrigin | undefined;
+    try {
+      origin = await rawOrigin(this.db, key);
+    } catch {
+      throw new StorageTransferError('provider_unavailable');
+    }
+    if (
+      origin?.backend === 'r2' &&
+      (!this.isR2Enabled() || this.r2BucketName !== origin.bucket)
+    ) {
+      throw new StorageTransferError('configuration');
+    }
+    return origin;
+  }
+
   /**
    * Retrieve an object from local storage or cloud and save it to a target local path
    */
@@ -431,7 +375,12 @@ export class StorageService {
       const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
       const localFilePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
 
-      if (fs.existsSync(localFilePath) && fs.statSync(localFilePath).size > 0) {
+      const origin = await this.readOrigin(key);
+      if (
+        origin?.backend !== 'r2' &&
+        fs.existsSync(localFilePath) &&
+        fs.statSync(localFilePath).size > 0
+      ) {
         const destDir = path.dirname(targetPath);
         if (!fs.existsSync(destDir)) {
           fs.mkdirSync(destDir, { recursive: true });
@@ -441,10 +390,10 @@ export class StorageService {
       }
 
       // If not locally on disk, download from Cloudflare R2
-      if (this.isR2Enabled()) {
+      if (origin?.backend !== 'local' && this.isR2Enabled()) {
         try {
           const getCmd = new GetObjectCommand({
-            Bucket: this.r2BucketName!,
+            Bucket: origin?.bucket ?? this.r2BucketName!,
             Key: key,
           });
           const getRes = await this.s3Client!.send(getCmd);
@@ -481,15 +430,20 @@ export class StorageService {
       const objectsDir = path.join(process.cwd(), 'storage_local', 'objects');
       const localFilePath = path.join(objectsDir, key.replace(/[/\\]/g, '_'));
 
-      if (fs.existsSync(localFilePath) && fs.statSync(localFilePath).size > 0) {
+      const origin = await this.readOrigin(key);
+      if (
+        origin?.backend !== 'r2' &&
+        fs.existsSync(localFilePath) &&
+        fs.statSync(localFilePath).size > 0
+      ) {
         return fs.readFileSync(localFilePath);
       }
 
       // Cloudflare R2 retrieval
-      if (this.isR2Enabled()) {
+      if (origin?.backend !== 'local' && this.isR2Enabled()) {
         try {
           const getCmd = new GetObjectCommand({
-            Bucket: this.r2BucketName!,
+            Bucket: origin?.bucket ?? this.r2BucketName!,
             Key: key,
           });
           const getRes = await this.s3Client!.send(getCmd);
@@ -497,24 +451,60 @@ export class StorageService {
             const bytes = await getRes.Body.transformToByteArray();
             return Buffer.from(bytes);
           }
-        } catch (r2Err: unknown) {
-          this.logger.warn(
-            `Cloudflare R2 getObjectBuffer failed for ${key}: ${(r2Err as Error).message}`,
-          );
+        } catch {
+          this.logger.warn('R2 buffer download failed');
         }
       }
-    } catch (err: unknown) {
-      this.logger.warn(
-        `Failed reading storage buffer for ${key}: ${(err as Error).message}`,
-      );
+    } catch {
+      this.logger.warn('Storage buffer read failed');
     }
     return null;
+  }
+
+  private apiBase() {
+    const configured =
+      this.configService.get<string>('app.apiUrl') ||
+      this.configService.get<string>('NEXT_PUBLIC_API_URL');
+    const port = this.configService.get<number>('port') || 8080;
+    return (
+      configured?.replace(/\/$/, '') || 'http://localhost:' + port + '/api/v1'
+    );
+  }
+
+  rawRedirect(key: string, origin: RawOrigin | undefined): string | undefined {
+    if (
+      origin &&
+      (origin.backend !== 'r2' || origin.bucket !== this.r2BucketName)
+    )
+      return undefined;
+    const base =
+      this.r2PublicUrl || this.configService.get<string>('storage.cdnUrl');
+    if (!base || base.includes('placeholder')) return undefined;
+    try {
+      const url = new URL(base);
+      if (
+        url.protocol !== 'https:' ||
+        url.username ||
+        url.password ||
+        url.search ||
+        url.hash
+      )
+        return undefined;
+      url.pathname = url.pathname.replace(/\/$/, '') + '/' + key;
+      return url.href;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
    * Resolve public or signed CDN URL for HLS manifest playback
    */
   getPublicUrl(key: string): string {
+    // Resolve the durable session at request time, including for legacy keys
+    // whose bucket name happens to be "local" or "r2".
+    if (isRawKey(key))
+      return this.apiBase() + '/storage/stream?key=' + encodeURIComponent(key);
     if (this.r2PublicUrl && !this.r2PublicUrl.includes('placeholder')) {
       return `${this.r2PublicUrl.replace(/\/$/, '')}/${key}`;
     }

@@ -10,7 +10,11 @@ import {
   enqueueCleanup,
   stageGeneration,
 } from '../src/modules/transcoder/artifact.store';
-import { Logger } from '@nestjs/common';
+import {
+  ConflictException,
+  Logger,
+  ServiceUnavailableException,
+} from '@nestjs/common';
 import { TranscoderProcessor } from '../src/modules/transcoder/transcoder.processor';
 import {
   MAX_ATTEMPT,
@@ -67,7 +71,22 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
   let video: VideoService;
   let worker: TranscoderService;
   const secret = randomUUID();
-  const storage = { completeMultipartUpload: jest.fn() };
+  const storage = {
+    isR2Enabled: jest.fn(() => true),
+    getDefaultBucketId: jest.fn(() => 'bucket'),
+    createUpload: jest.fn(async () => randomUUID() as string),
+    refreshUpload: jest.fn(
+      async ({ key }: { key: string }, uploadId: string) => ({
+        key,
+        uploadId,
+        objectId: key,
+        partSize: 5242880,
+        parts: [{ partNumber: 1, url: randomUUID() }],
+      }),
+    ),
+    verifyUploadParts: jest.fn(),
+    finalizeUpload: jest.fn(),
+  };
   const redis = {
     lrem: jest.fn(),
     rpush: jest.fn().mockResolvedValue(1),
@@ -122,7 +141,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 9) {
+  async function migrateThrough(last = 10) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -162,10 +181,283 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
   const complete = (videoId: string) =>
     video.completeVideo('owner', {
       videoId,
-      storageKey: 'raw.mp4',
+      storageKey: 'raw/bucket/123-video.mp4',
       duration: 20,
+      parts: [{ PartNumber: 1, ETag: 'a'.repeat(32) }],
       uploadId: 'multipart',
     });
+
+  describe('Goal 1.3 B', () => {
+    const metadata = { title: 'Video', slug: 'video', size: 100 };
+    const init = () => video.initVideo('owner', metadata, 'stable-key');
+    const sessions = async () =>
+      (await pool.query('SELECT * FROM upload_sessions')).rows;
+    const request = ({
+      video,
+      uploadData,
+    }: Awaited<ReturnType<typeof init>>) => ({
+      videoId: video.id,
+      storageKey: uploadData.key,
+      duration: 20,
+      uploadId: uploadData.uploadId,
+      parts: [{ PartNumber: 1, ETag: 'b'.repeat(32) }],
+    });
+    const publish = () =>
+      jest.spyOn(worker, 'enqueueTranscodeJob').mockResolvedValue(true);
+
+    beforeEach(async () => {
+      await migrateThrough();
+    });
+
+    it('commits once before create, refuses concurrent re-creation and refreshes only the pinned target at quota', async () => {
+      const cap = process.env.MAX_USER_STORAGE_CAP_BYTES;
+      process.env.MAX_USER_STORAGE_CAP_BYTES = '250';
+      try {
+        let pendingStatus: number | undefined;
+        storage.createUpload.mockImplementationOnce(async () => {
+          // Another connection must be able to observe the reservation and get the quota lock.
+          expect(await sessions()).toHaveLength(1);
+          pendingStatus = await init().then(
+            () => 200,
+            (err) => err.status,
+          );
+          return 'provider-id';
+        });
+        const first = await init();
+        expect(pendingStatus).toBe(503);
+        storage.isR2Enabled.mockReturnValue(false);
+        const replay = await init();
+        expect(replay.video.id).toBe(first.video.id);
+        expect(replay.uploadData.uploadId).toBe('provider-id');
+        expect(replay.uploadData.parts).not.toEqual(first.uploadData.parts);
+        expect(storage.refreshUpload).toHaveBeenLastCalledWith(
+          {
+            key: first.uploadData.key,
+            bucket: 'bucket',
+            size: 100,
+            backend: 'r2',
+          },
+          'provider-id',
+        );
+        await expect(
+          video.initVideo('owner', metadata, 'new-key'),
+        ).rejects.toThrow(/quota/i);
+        expect(storage.createUpload).toHaveBeenCalledTimes(1);
+        expect((await pool.query('SELECT id FROM videos')).rows).toEqual([
+          { id: first.video.id },
+        ]);
+        expect(await sessions()).toEqual([
+          expect.objectContaining({
+            key_digest: createHash('sha256').update('stable-key').digest('hex'),
+            provider_upload_id: 'provider-id',
+          }),
+        ]);
+      } finally {
+        storage.isR2Enabled.mockReturnValue(true);
+        if (cap === undefined) delete process.env.MAX_USER_STORAGE_CAP_BYTES;
+        else process.env.MAX_USER_STORAGE_CAP_BYTES = cap;
+      }
+    });
+
+    it('distinguishes conflicting metadata, different owners, unkeyed calls and deleted sessions', async () => {
+      const first = await init();
+      await expect(
+        video.initVideo(
+          'owner',
+          { ...metadata, title: 'changed' },
+          'stable-key',
+        ),
+      ).rejects.toMatchObject({ status: 409 });
+      const other = await video.initVideo('other', metadata, 'stable-key');
+      const unkeyed = await Promise.all([
+        video.initVideo('owner', metadata),
+        video.initVideo('owner', metadata),
+      ]);
+      expect(
+        new Set([first, other, ...unkeyed].map((v) => v.uploadData.key)).size,
+      ).toBe(4);
+      await pool.query('DELETE FROM videos WHERE id=$1', [first.video.id]);
+      await expect(init()).rejects.toMatchObject({ status: 409 });
+      expect(storage.createUpload).toHaveBeenCalledTimes(4);
+      expect(await sessions()).toHaveLength(4);
+    });
+
+    it('isolates an uncertain create even after expiry and refuses an invented ID', async () => {
+      storage.createUpload.mockRejectedValueOnce(
+        new ServiceUnavailableException(),
+      );
+      await expect(init()).rejects.toMatchObject({ status: 503 });
+      await pool.query(
+        "UPDATE upload_sessions SET lease_until=now()-interval '1 second'",
+      );
+      await expect(init()).rejects.toMatchObject({ status: 503 });
+      const [session] = await sessions();
+      expect(session.provider_upload_id).toBeNull();
+      await expect(
+        video.completeVideo('owner', {
+          videoId: session.video_id,
+          storageKey: session.object_key,
+          uploadId: 'invented',
+          duration: 1,
+          parts: [{ PartNumber: 1, ETag: 'a'.repeat(32) }],
+        }),
+      ).rejects.toMatchObject({ status: 503 });
+      expect(storage.createUpload).toHaveBeenCalledTimes(1);
+      expect(storage.finalizeUpload).not.toHaveBeenCalled();
+      expect((await read(session.video_id)).status).toBe('uploading');
+    });
+
+    it('rejects mismatched evidence before and after closure without poisoning the valid completion', async () => {
+      const dto = request(await init());
+      const dispatch = publish();
+      const mismatches = async () => {
+        await expect(
+          video.completeVideo('owner', { ...dto, storageKey: 'unbound' }),
+        ).rejects.toMatchObject({ status: 400 });
+        await expect(
+          video.completeVideo('owner', { ...dto, uploadId: 'unbound' }),
+        ).rejects.toMatchObject({ status: 409 });
+        await expect(video.completeVideo('other', dto)).rejects.toMatchObject({
+          status: 404,
+        });
+      };
+      await mismatches();
+      storage.verifyUploadParts.mockRejectedValueOnce(new ConflictException());
+      await expect(
+        video.completeVideo('owner', {
+          ...dto,
+          parts: [{ PartNumber: 1, ETag: 'c'.repeat(32) }],
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+      expect((await sessions())[0].completion_digest).toBeNull();
+      expect(storage.finalizeUpload).not.toHaveBeenCalled();
+      const completed = await video.completeVideo('owner', dto);
+      await mismatches();
+      await expect(
+        video.completeVideo('owner', { ...dto, duration: 99 }),
+      ).rejects.toMatchObject({ status: 409 });
+      await expect(video.completeVideo('owner', dto)).resolves.toEqual(
+        completed,
+      );
+      await expect(init()).rejects.toMatchObject({ status: 409 });
+      expect(storage.finalizeUpload).toHaveBeenCalledTimes(1);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps frozen parts after a lost provider reply and accepts only identical reconciliation', async () => {
+      const dto = request(await init());
+      const dispatch = publish();
+      storage.finalizeUpload.mockRejectedValueOnce(new Error('lost reply'));
+      await expect(video.completeVideo('owner', dto)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect((await sessions())[0]).toMatchObject({
+        completion_digest: expect.stringMatching(/^[a-f0-9]{64}$/),
+        closed_at: null,
+        lease_until: null,
+      });
+      await expect(init()).rejects.toMatchObject({ status: 409 });
+      await expect(
+        video.completeVideo('owner', {
+          ...dto,
+          parts: [{ PartNumber: 1, ETag: 'c'.repeat(32) }],
+        }),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(dispatch).not.toHaveBeenCalled();
+      await expect(video.completeVideo('owner', dto)).resolves.toMatchObject({
+        status: 'uploaded',
+      });
+      expect(storage.verifyUploadParts).toHaveBeenCalledTimes(1);
+      expect(storage.finalizeUpload).toHaveBeenCalledTimes(2);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+
+    it('rolls back status, membership, count and dispatch together after provider success and retries once', async () => {
+      const playlistId = (
+        await pool.query(
+          "INSERT INTO playlist(user_id,name) VALUES ('owner','test') RETURNING id",
+        )
+      ).rows[0].id;
+      const dto = request(
+        await video.initVideo('owner', { ...metadata, playlistId }, 'my-key'),
+      );
+      const dispatch = publish();
+      await pool.query(
+        'ALTER TABLE upload_sessions ADD CONSTRAINT simulate_close_failure CHECK (closed_at IS NULL)',
+      );
+      await expect(video.completeVideo('owner', dto)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(storage.finalizeUpload).toHaveBeenCalledTimes(1);
+      expect(dispatch).not.toHaveBeenCalled();
+      expect(await read(dto.videoId)).toMatchObject({
+        status: 'uploading',
+        attempt: 0,
+      });
+      const counts = async () =>
+        (
+          await pool.query(
+            'SELECT total_videos,(SELECT count(*)::int FROM playlist_memberships) AS memberships FROM playlist',
+          )
+        ).rows[0];
+      expect(await counts()).toEqual({ total_videos: 0, memberships: 0 });
+      await pool.query(
+        'ALTER TABLE upload_sessions DROP CONSTRAINT simulate_close_failure',
+      );
+      await video.completeVideo('owner', dto);
+      await video.completeVideo('owner', dto);
+      expect(await counts()).toEqual({ total_videos: 1, memberships: 1 });
+      expect(await read(dto.videoId)).toMatchObject({
+        status: 'uploaded',
+        attempt: 1,
+        enqueue_state: 'pending',
+      });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect(dispatch).toHaveBeenCalledWith(
+        expect.objectContaining({ jobId: dispatchId(dto.videoId, 1) }),
+      );
+      expect(storage.verifyUploadParts).toHaveBeenCalledTimes(1);
+    });
+
+    it('fences a stale finalizer even when its provider call succeeds', async () => {
+      const dto = request(await init());
+      const dispatch = publish();
+      storage.finalizeUpload.mockImplementationOnce(async () => {
+        await pool.query(
+          "UPDATE upload_sessions SET lease_until=now()-interval '1 second'",
+        );
+      });
+      await expect(video.completeVideo('owner', dto)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(dispatch).not.toHaveBeenCalled();
+      expect((await read(dto.videoId)).status).toBe('uploading');
+      await video.completeVideo('owner', dto);
+      expect(dispatch).toHaveBeenCalledTimes(1);
+      expect((await sessions())[0].closed_at).toBeInstanceOf(Date);
+    });
+
+    it('binds legacy only after proving a unique mapping and exact provider parts', async () => {
+      const dispatch = publish();
+      const id = await seed('uploading', 0);
+      const conflicting = await seed('uploading', 0);
+      await pool.query(
+        "UPDATE videos SET storage_key='raw/bucket/123-video.mp4'",
+      );
+      await expect(complete(id)).rejects.toMatchObject({ status: 409 });
+      expect(storage.verifyUploadParts).not.toHaveBeenCalled();
+      await pool.query('DELETE FROM videos WHERE id=$1', [conflicting]);
+      storage.verifyUploadParts.mockRejectedValueOnce(new ConflictException());
+      await expect(complete(id)).rejects.toMatchObject({ status: 409 });
+      expect(await sessions()).toEqual([]);
+      await complete(id);
+      expect((await sessions())[0]).toMatchObject({
+        legacy: true,
+        provider_upload_id: 'multipart',
+      });
+      expect(dispatch).toHaveBeenCalledTimes(1);
+    });
+  });
 
   describe('Goal 1.3 A', () => {
     const db = () => drizzle(pool, { schema });
@@ -843,11 +1135,22 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       )
     ).rows[0].id;
     const id = await seed('uploading', 0, playlist);
-    storage.completeMultipartUpload.mockImplementation(async () => delay(150));
+    await pool.query(
+      "UPDATE videos SET storage_key='raw/bucket/123-video.mp4'",
+    );
+    let concurrentStatus: number | undefined;
+    storage.finalizeUpload.mockImplementationOnce(async () => {
+      concurrentStatus = await complete(id).then(
+        () => 200,
+        (err) => err.status,
+      );
+    });
     const dispatch = jest.spyOn(worker, 'enqueueTranscodeJob');
-    const results = await Promise.all([complete(id), complete(id)]);
+    const winner = await complete(id);
+    expect(concurrentStatus).toBe(503);
+    const results = [winner, await complete(id)];
     expect(results.map((x) => x.status)).toEqual(['uploaded', 'uploaded']);
-    expect(storage.completeMultipartUpload).toHaveBeenCalledTimes(1);
+    expect(storage.finalizeUpload).toHaveBeenCalledTimes(1);
     expect(dispatch).toHaveBeenCalledTimes(1);
     await expect(dispatch.mock.results[0].value).resolves.toBe(true);
     expect(redis.rpush).toHaveBeenCalledTimes(1);
@@ -873,7 +1176,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       await lock.query('BEGIN');
       await lock.query('SELECT id FROM videos WHERE id=$1 FOR UPDATE', [id]);
       await expect(complete(id)).rejects.toMatchObject({ status: 503 });
-      expect(storage.completeMultipartUpload).not.toHaveBeenCalled();
+      expect(storage.finalizeUpload).not.toHaveBeenCalled();
       expect(redis.rpush).not.toHaveBeenCalled();
     } finally {
       await lock.query('ROLLBACK');

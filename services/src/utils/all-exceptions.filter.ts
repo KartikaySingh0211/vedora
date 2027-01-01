@@ -42,18 +42,22 @@ export class AllExceptionsFilter implements ExceptionFilter {
     }
 
     // Safe logging: sanitize sensitive headers and URL query parameters
-    const safeUrl = request.url?.replace(
-      /([?&](key|secret|token)=)[^&]+/gi,
-      '$1***',
-    );
+    // Upload URLs carry opaque session IDs and storage credentials.
+    const path = request.url?.split('?', 1)[0];
+    const isUpload = /\/storage\/mock-upload\/?$/i.test(path);
+    const safeUrl = isUpload
+      ? path
+      : request.url?.replace(/([?&](key|secret|token)=)[^&]+/gi, '$1***');
     const rawIp = request.ip || request.headers['x-forwarded-for'] || 'unknown';
     const clientIp = Array.isArray(rawIp) ? rawIp.join(',') : String(rawIp);
 
     this.logger.error(
       `[${request.method}] ${safeUrl} - Status: ${status} - Client: ${clientIp} - Error: ${
-        exception instanceof Error
-          ? exception.message
-          : JSON.stringify(exception)
+        isUpload
+          ? errorName
+          : exception instanceof Error
+            ? exception.message
+            : JSON.stringify(exception)
       }`,
     );
 

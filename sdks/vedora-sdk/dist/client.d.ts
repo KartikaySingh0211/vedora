@@ -19,7 +19,7 @@ export declare class VedoraClient {
         /**
          * Step 1: Initialize an upload, validate quotas, reserve storage, and get presigned parts
          */
-        init: (metadata: VideoMetadataInput) => Promise<VideoInitResult>;
+        init: (metadata: VideoMetadataInput, { idempotencyKey }?: Pick<UploadOptions, "idempotencyKey">) => Promise<VideoInitResult>;
         /**
          * Step 3: Complete upload after cloud storage finishes, updating playlist counts
          */

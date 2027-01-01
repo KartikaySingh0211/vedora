@@ -325,6 +325,8 @@ export const upload_sessions = pgTable(
     object_key: text('object_key').notNull(),
     expected_size: bigint('expected_size', { mode: 'bigint' }).notNull(),
     provider_upload_id: text('provider_upload_id'),
+    completion_digest: text('completion_digest'),
+    legacy: boolean('legacy').default(false).notNull(),
     ...claimColumns(),
     created_at: recordedAt(),
     closed_at: timestamp('closed_at', { withTimezone: true }),
@@ -349,6 +351,12 @@ export const upload_sessions = pgTable(
       AND ${t.expected_size} > 0 AND ${t.backend} IN ('local','r2')
       AND ${t.bucket} ~ '[^[:space:]]' AND ${t.object_key} ~ '[^[:space:]]'
       AND (${t.provider_upload_id} IS NULL OR ${t.provider_upload_id} ~ '[^[:space:]]')`,
+    ),
+    check(
+      'upload_sessions_completion_check',
+      sql`${t.completion_digest} IS NULL OR (
+        ${t.completion_digest} ~ '^[0-9a-f]{64}$' AND ${t.provider_upload_id} IS NOT NULL
+      )`,
     ),
     check(
       'upload_sessions_claim_check',

@@ -1,5 +1,7 @@
 ﻿# ADR-007: Vedora Upload SDK Architecture and Multipart Pipeline
 
+**Phase B update.** [ADR-023](ADR-023-recoverable-uploads.md) extends initialization with optional idempotency and requires genuine part tags. See the [SDK retry guide](../api-docs/README.md#recovering-an-upload) and [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md) for compatibility and verification.
+
 ## Status
 Accepted
 

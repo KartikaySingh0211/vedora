@@ -1750,6 +1750,14 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.3 Phase B
+
+2027-01-01 — Following [Phase A integration and approved cleanup](v2/PROGRESS.md#goal-13-phase-a), A01 coordinated the [C01–C03](v2/plans/goal-1.3.md#finding-register) implementation begun on December 31. Holding SQL locks during provider calls could strand storage without a usable identity. [ADR-023](decisions/ADR-023-recoverable-uploads.md) compares the alternatives and records the chosen reservation, provider verification and fenced apply sequence. Unknown creation outcomes stay isolated. [BUG-028](bug-fixes/BUG-028-recoverable-uploads.md) traces files, failures, fixes, independent review and limits.
+
+A02 added migration 0010, durable session integration, video and storage controllers and services, route parsers and local and R2 helpers. A01 integrated SDK source and dist, CORS and upload error handling. A03 updated the CI gate. A04 tested the HTTP, storage, lifecycle and SDK contracts and regenerated OpenAPI. A05 found the initial body limit and raw origin defects, then passed the corrected revision. A06 synchronized the [API guide](api-docs/README.md#recovering-an-upload), schemas, system diagrams, runbook, project guides and V2 records.
+
+[Integrated verification](v2/PROGRESS.md#goal-13-phase-b) passed 377 backend tests, 76 lifecycle cases, 13 SDK tests, backend and SDK builds, dashboard build and landing lint and build. Existing test-inclusive type and schema formatting diagnostics remain recorded. Real signing was exercised offline. No production migration, live R2 transfer, rollout, merge or Phase C work.
+
 ## Goal 1.3 Phase A
 
 2026-12-31 — [C01 and C09](v2/plans/goal-1.3.md#finding-register) require evidence that can survive provider uncertainty and deletion. A02 added five tables in `services/src/database/schema.ts`, generated `services/drizzle/0009_upload_artifacts.sql`, `meta/0009_snapshot.json` and `meta/_journal.json`, and introduced `upload-session.store.ts` and `artifact.store.ts`. [ADR-022](decisions/ADR-022-durable-evidence.md) explains the decision to retain evidence without backfilling legacy rows. No application wiring, SDK, HTTP, OpenAPI or provider changes.

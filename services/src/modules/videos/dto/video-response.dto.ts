@@ -25,13 +25,13 @@ export class StorageInitiateResultDto {
 
   @ApiProperty({
     description: 'Storage key path for the uploaded raw source video',
-    example: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4',
+    example: 'raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4',
   })
   key: string;
 
   @ApiProperty({
     description: 'Multipart upload session ID',
-    example: 'upl_9f83a2bc4e61d852',
+    example: 'vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911',
   })
   uploadId: string;
 
@@ -98,7 +98,7 @@ export class VideoResponseDto {
   @ApiProperty({
     description: 'Storage key path of the raw source file in cloud storage',
     nullable: true,
-    example: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4',
+    example: 'raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4',
   })
   storageKey: string | null;
 

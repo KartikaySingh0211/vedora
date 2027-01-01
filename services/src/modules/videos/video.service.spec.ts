@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+import * as sessions from './upload-session.store';
 import { Test, TestingModule } from '@nestjs/testing';
 import {
   BadRequestException,
@@ -14,19 +16,17 @@ describe('VideoService', () => {
 
   const mockStorageService = {
     getDefaultBucketId: jest.fn().mockReturnValue('bucket-uuid-123'),
-    initiateMultipartUpload: jest.fn().mockResolvedValue({
+    isR2Enabled: jest.fn().mockReturnValue(true),
+    createUpload: jest.fn().mockResolvedValue('vdr_upl_1'),
+    refreshUpload: jest.fn(async ({ key }: { key: string }) => ({
       objectId: 'vdr_obj_1',
-      key: 'raw/bucket/test.mp4',
+      key,
       uploadId: 'vdr_upl_1',
       partSize: 5242880,
-      parts: [
-        { partNumber: 1, url: 'https://storage.vedora.test/part1' },
-      ],
-    }),
-    completeMultipartUpload: jest.fn().mockResolvedValue({
-      success: true,
-      key: 'raw/bucket/test.mp4',
-    }),
+      parts: [{ partNumber: 1, url: 'https://storage.vedora.test/part1' }],
+    })),
+    verifyUploadParts: jest.fn(),
+    finalizeUpload: jest.fn(),
   };
 
   const mockTranscoderService = {
@@ -43,7 +43,8 @@ describe('VideoService', () => {
     tags: ['welcome'],
     storage_key: 'raw/bucket/test.mp4',
     bucket_id: 'bucket-uuid-123',
-    size: 100000000n,
+    attempt: 0,
+    size: 1000n,
     estimated_transcoded_size: 70000000n,
     duration: 0,
     status: 'uploading' as const,
@@ -56,6 +57,28 @@ describe('VideoService', () => {
     updated_at: new Date(),
   };
 
+  const receipt = {
+    uploadId: 'vdr_upl_1',
+    parts: [{ PartNumber: 1, ETag: 'etag1' }],
+  };
+  const session = {
+    video_id: sampleDbVideo.id,
+    user_id: 'user_1',
+    backend: 'r2',
+    bucket: sampleDbVideo.bucket_id,
+    object_key: sampleDbVideo.storage_key,
+    expected_size: sampleDbVideo.size,
+    provider_upload_id: receipt.uploadId,
+    version: 2,
+    legacy: false,
+    completion_digest: createHash('sha256')
+      .update(JSON.stringify([120, [[1, 'etag1']]]))
+      .digest('hex'),
+  } as sessions.UploadSession;
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
   const mockTx = {
     for: jest.fn(),
     execute: jest.fn().mockResolvedValue([{}]),
@@ -150,9 +173,37 @@ describe('VideoService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
+    it('rejects malformed keys before reserving storage', async () => {
+      for (const key of ['', ' ', 'x,y', 'x'.repeat(256)]) {
+        await expect(
+          service.initVideo(
+            'user_1',
+            { title: 'Video', slug: 'video', size: 1 },
+            key,
+          ),
+        ).rejects.toThrow(BadRequestException);
+      }
+      expect(mockDb.transaction).not.toHaveBeenCalled();
+    });
+
     it('should create video record with uploading status and return upload credentials', async () => {
       mockTx.where.mockResolvedValueOnce([]); // active videos
-      mockTx.returning.mockResolvedValueOnce([sampleDbVideo]);
+      const row = { ...sampleDbVideo, size: 100000000n };
+      mockTx.values.mockImplementationOnce((value) => {
+        row.storage_key = value.storage_key;
+        return mockTx;
+      });
+      mockTx.returning.mockResolvedValueOnce([row]);
+      mockTx.for.mockResolvedValue([row]);
+      jest.spyOn(sessions, 'reserveUpload').mockResolvedValue('created');
+      jest.spyOn(sessions, 'claimUpload').mockResolvedValue(1);
+      jest.spyOn(sessions, 'bindUpload').mockResolvedValue(true);
+      jest.spyOn(sessions, 'findSession').mockImplementation(async () => ({
+        ...session,
+        object_key: row.storage_key,
+        expected_size: row.size,
+        completion_digest: null,
+      }));
 
       const result = await service.initVideo('user_1', {
         title: 'Intro Video',
@@ -168,9 +219,19 @@ describe('VideoService', () => {
   });
 
   describe('completeVideo', () => {
+    beforeEach(() => {
+      mockTx.for.mockReset().mockResolvedValue([sampleDbVideo]);
+      jest.spyOn(sessions, 'findSession').mockResolvedValue(session);
+      jest.spyOn(sessions, 'claimUpload').mockResolvedValue(3);
+      jest.spyOn(sessions, 'closeUpload').mockResolvedValue(true);
+      jest.spyOn(sessions, 'releaseCompletion').mockResolvedValue(undefined);
+      jest.spyOn(sessions, 'recordMembership').mockResolvedValue(true);
+    });
+
     it('should throw UnauthorizedException if userId is empty', async () => {
       await expect(
         service.completeVideo('', {
+          ...receipt,
           videoId: 'vid-1',
           storageKey: 'key',
           duration: 10,
@@ -182,6 +243,7 @@ describe('VideoService', () => {
       mockTx.for.mockResolvedValueOnce([]);
       await expect(
         service.completeVideo('user_1', {
+          ...receipt,
           videoId: 'vid-missing',
           storageKey: 'key',
           duration: 10,
@@ -192,8 +254,12 @@ describe('VideoService', () => {
     it('should return already completed video idempotently without error', async () => {
       const completedVideo = { ...sampleDbVideo, status: 'uploaded' as const };
       mockTx.for.mockResolvedValueOnce([completedVideo]);
+      jest
+        .mocked(sessions.findSession)
+        .mockResolvedValueOnce({ ...session, closed_at: new Date() });
 
       const result = await service.completeVideo('user_1', {
+        ...receipt,
         videoId: 'vid-uuid-1',
         storageKey: 'raw/bucket/test.mp4',
         duration: 120,
@@ -207,6 +273,7 @@ describe('VideoService', () => {
 
       await expect(
         service.completeVideo('user_1', {
+          ...receipt,
           videoId: 'vid-uuid-1',
           storageKey: 'tampered-key.mp4',
           duration: 120,
@@ -219,6 +286,7 @@ describe('VideoService', () => {
 
       await expect(
         service.completeVideo('user_1', {
+          ...receipt,
           videoId: 'vid-uuid-1',
           storageKey: 'raw/bucket/test.mp4',
           duration: 120,
@@ -235,6 +303,7 @@ describe('VideoService', () => {
 
       await expect(
         service.completeVideo('user_1', {
+          ...receipt,
           videoId: 'vid-uuid-1',
           storageKey: 'raw/bucket/test.mp4',
           duration: 120,
@@ -243,20 +312,24 @@ describe('VideoService', () => {
       ).rejects.toThrow(BadRequestException);
     });
 
-    it('should reject and abort when storageService.completeMultipartUpload fails', async () => {
+    it('should reject and abort when storageService.finalizeUpload fails', async () => {
       mockTx.for.mockResolvedValueOnce([sampleDbVideo]);
-      mockStorageService.completeMultipartUpload.mockRejectedValueOnce(
+      mockStorageService.finalizeUpload.mockRejectedValueOnce(
         new Error('Cloudflare R2 multipart completion failed: InvalidPart'),
       );
 
       await expect(
         service.completeVideo('user_1', {
+          ...receipt,
           videoId: 'vid-uuid-1',
           storageKey: 'raw/bucket/test.mp4',
           duration: 120,
           parts: [{ PartNumber: 1, ETag: 'etag1' }],
         }),
-      ).rejects.toThrow('Cloudflare R2 multipart completion failed');
+      ).rejects.toMatchObject({ status: 503 });
+      expect(mockStorageService.finalizeUpload).toHaveBeenCalledTimes(1);
+      expect(sessions.releaseCompletion).toHaveBeenCalledTimes(1);
+      expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
     });
 
     it('should update video to uploaded status and atomically increment playlist count', async () => {
@@ -271,6 +344,7 @@ describe('VideoService', () => {
       mockTx.returning.mockResolvedValueOnce([updatedDbVideo]);
 
       const result = await service.completeVideo('user_1', {
+        ...receipt,
         videoId: 'vid-uuid-1',
         storageKey: 'raw/bucket/test.mp4',
         duration: 120,
@@ -278,6 +352,19 @@ describe('VideoService', () => {
 
       expect(result.status).toBe('uploaded');
       expect(result.duration).toBe(120);
+      expect(sessions.recordMembership).toHaveBeenCalledWith(
+        mockTx,
+        sampleDbVideo.id,
+        sampleDbVideo.playlist_id,
+      );
+      expect(mockTx.set).toHaveBeenCalledWith({
+        total_videos: expect.anything(),
+      });
+      expect(sessions.closeUpload).toHaveBeenCalledWith(
+        mockTx,
+        sampleDbVideo.id,
+        3,
+      );
     });
   });
 

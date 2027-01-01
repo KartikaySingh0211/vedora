@@ -1,6 +1,6 @@
 # ADR-022 — Durable upload and artifact evidence
 
-2026-12-31 · [Goal 1.3 A](../v2/plans/goal-1.3.md) · Storage implemented for verification. Phase acceptance is pending.
+2026-12-31 · [Goal 1.3 A](../v2/plans/goal-1.3.md) · Integrated in the goal branch. See [Phase A evidence](../v2/PROGRESS.md#goal-13-phase-a).
 
 ## Context
 
@@ -19,6 +19,6 @@ Upload and cleanup claims lock the row before sampling PostgreSQL time. An idle 
 
 ## Compatibility and rollback
 
-Only stores and schema are provided. The existing API, dispatch, callbacks, playback, quota and deletion paths do not call these helpers. No backfill, provider operation, feature activation or deployment is included. Apply 0009 before introducing callers. If a future consumer fails, pause those writes, retain the tables and reconcile open claims and inventory before retrying. Dropping the tables would destroy evidence.
+Phase A provided only stores and schema. [ADR-023](ADR-023-recoverable-uploads.md) connects upload and membership callers in Phase B and [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md) records the verification. No backfill, provider operation, feature activation or deployment is included. Apply 0009 before introducing callers. If a future consumer fails, pause those writes, retain the tables and reconcile open claims and inventory before retrying. Dropping the tables would destroy evidence.
 
 The [CI gate](ADR-021-lifecycle-ci.md) now requires eight additional PostgreSQL-only cases. [Phase evidence](../v2/PROGRESS.md#goal-13-phase-a) distinguishes storage checks from the future process and provider tests.

@@ -74,9 +74,14 @@ class VedoraClient {
         /**
          * Step 1: Initialize an upload, validate quotas, reserve storage, and get presigned parts
          */
-        init: async (metadata) => {
+        init: async (metadata, { idempotencyKey } = {}) => {
+            if (idempotencyKey !== undefined &&
+                (typeof idempotencyKey !== 'string' || !/^[\x21-\x2b\x2d-\x7e]{1,255}$/.test(idempotencyKey))) {
+                throw new types_1.VedoraError('Invalid Idempotency-Key', 'init');
+            }
             return this.request('/videos/init', {
                 method: 'POST',
+                headers: idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : {},
                 body: JSON.stringify(metadata),
             }, 'init');
         },
@@ -86,7 +91,7 @@ class VedoraClient {
         complete: async (dto) => {
             return this.request('/videos/complete', {
                 method: 'POST',
-                body: JSON.stringify(dto),
+                body: JSON.stringify({ ...dto, duration: dto.duration ?? 0 }),
             }, 'complete');
         },
         /**
@@ -128,7 +133,7 @@ class VedoraClient {
                 size: file.size,
                 duration: metadata.duration ?? options?.duration,
             };
-            const initResult = await this.videos.init(initPayload);
+            const initResult = await this.videos.init(initPayload, options);
             // 2. Direct upload to cloud storage
             const { storageKey, completedParts } = await (0, uploader_1.uploadFileDirectly)(file, initResult.uploadData, options);
             // 3. Complete upload registration
@@ -136,7 +141,7 @@ class VedoraClient {
                 videoId: initResult.video.id,
                 storageKey,
                 duration: options?.duration || 0,
-                uploadId: initResult.uploadData?.uploadId,
+                uploadId: initResult.uploadData.uploadId,
                 parts: completedParts,
             });
             return completedRecord;

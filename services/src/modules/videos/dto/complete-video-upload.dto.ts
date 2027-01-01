@@ -4,11 +4,13 @@ import {
   IsUUID,
   IsInt,
   Min,
-  IsOptional,
+  ArrayNotEmpty,
+  ValidateNested,
+  Max,
   IsArray,
 } from 'class-validator';
 import { Type } from 'class-transformer';
-import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
+import { ApiProperty } from '@nestjs/swagger';
 
 export class CompletedPartDto {
   @ApiProperty({
@@ -17,14 +19,16 @@ export class CompletedPartDto {
     minimum: 1,
   })
   @IsInt()
+  @Min(1)
   PartNumber: number;
 
   @ApiProperty({
     description:
       'ETag identifier returned by storage upon completing this chunk upload',
-    example: '"mock-etag-1-1730000000000"',
+    example: '"d41d8cd98f00b204e9800998ecf8427e"',
   })
   @IsString()
+  @IsNotEmpty()
   ETag: string;
 }
 
@@ -41,7 +45,7 @@ export class CompleteVideoUploadDto {
 
   @ApiProperty({
     description: 'Storage object key assigned during initialization',
-    example: 'videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4',
+    example: 'raw/r2/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4',
   })
   @IsString()
   @IsNotEmpty()
@@ -56,22 +60,25 @@ export class CompleteVideoUploadDto {
   @Type(() => Number)
   @IsInt()
   @Min(0, { message: 'Duration must be a non-negative integer' })
+  @Max(2147483647)
   duration: number;
 
-  @ApiPropertyOptional({
-    description:
-      'Cloud storage multipart upload ID if using S3/R2 provider',
+  @ApiProperty({
+    description: 'Exact multipart upload ID returned during initialization',
     example: 'upload_session_abc123',
   })
-  @IsOptional()
+  @IsNotEmpty()
   @IsString()
-  uploadId?: string;
+  uploadId: string;
 
-  @ApiPropertyOptional({
-    description: 'List of completed part numbers and corresponding ETags',
+  @ApiProperty({
+    description:
+      'All completed parts in sequential order, starting at 1, with their original ETags',
     type: [CompletedPartDto],
   })
-  @IsOptional()
   @IsArray()
-  parts?: CompletedPartDto[];
+  @ArrayNotEmpty()
+  @ValidateNested({ each: true })
+  @Type(() => CompletedPartDto)
+  parts: CompletedPartDto[];
 }

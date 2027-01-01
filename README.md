@@ -38,6 +38,8 @@ Vedora addresses these challenges with an integrated, developer-first platform: 
 
 1. **Direct-to-Cloud Ingestion, Cloudflare R2 & Background Queue**:
    Video files are sliced and uploaded directly to Cloudflare R2 using presigned multipart chunk URLs with bounded exponential backoff retries and `AbortSignal` cancellation. Dashboard uploads run inside a non-blocking right sidebar queue with real-time transfer telemetry (MB/s speed, ETA), allowing users to browse without interruption.
+
+   To retry initialization, reuse `client.videos.init(metadata, { idempotencyKey })` with the same metadata. Save the original completion request securely before sending it. Follow the [SDK recovery guide](docs/api-docs/README.md#recovering-an-upload) for uncertain responses.
 2. **Dual-Layer Authentication & Multi-Tier Caching**:
    `DualAuthGuard` validates either Clerk session JWTs (for dashboard users) or high-entropy API keys (`VDR_<32hex>_<secret>`). Keys are hashed with Argon2id; verification follows a 3-tier sequence (L1 local in-memory LRU, L2 Redis with HMAC-SHA256 digest keys, L3 Neon PostgreSQL).
 3. **Atomic Quota Enforcement via PostgreSQL Advisory Locks**:
@@ -93,9 +95,10 @@ flowchart TD
     SDK -->|"3. /videos/complete"| VideoService
 
     VideoService --> QuotaLock
-    QuotaLock --> NeonDB
+    QuotaLock -->|Commit video and upload intent| NeonDB
+    VideoService -->|Verify bytes and commit completion| NeonDB
 
-    VideoService -->|"Enqueue Transcode Job"| RedisQueue
+    VideoService -->|"Dispatch after commit"| RedisQueue
     RedisQueue -->|"Dequeue Job"| TranscodeWorker
     TranscodeWorker -->|"Generate HLS (.m3u8 & .ts)"| LocalStorage
     TranscodeWorker -.->|"Upload HLS Assets"| R2
@@ -269,7 +272,7 @@ npm test
 # 2. Backend TypeScript compilation
 npm run build
 
-# 3. TypeScript SDK test suite (11 tests across 5 suites)
+# 3. TypeScript SDK test suite (13 tests across 6 suites)
 cd ../sdks/vedora-sdk
 npm test
 
@@ -313,8 +316,9 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
 | **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. |
 | **[ADR-020](docs/decisions/ADR-020-dlq-operations.md)** | [Dead-letter review](docs/v2/transcode-dlq-runbook.md) | Leave `TRANSCODE_DLQ_PURGE_ENABLED` unset pending rollout approval. Only owners can request individual retries. |
-| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 68 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
-| **[ADR-022](docs/decisions/ADR-022-durable-evidence.md)** | [Upload and artifact evidence](docs/bug-fixes/BUG-027-claim-clock.md) | Migration 0009 adds five empty tables. Runtime integration is pending. |
+| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 76 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
+| **[ADR-022](docs/decisions/ADR-022-durable-evidence.md)** | [Upload and artifact evidence](docs/bug-fixes/BUG-027-claim-clock.md) | Migration 0009 supplies five tables for staged recovery work. |
+| **[ADR-023](docs/decisions/ADR-023-recoverable-uploads.md)** | [Recoverable uploads](docs/bug-fixes/BUG-028-recoverable-uploads.md) | Migration 0010 records completion receipts. Exact retries reconcile the pinned object before publication. |
 | **[ADR-019](docs/decisions/ADR-019-retry-scheduling.md)** | Guarded retries | Leave `TRANSCODE_RETRY_ENABLED` unset pending rollout approval. [Owner retry](docs/api-docs/README.md) requires a usable source mapping. |
 
 ---
@@ -348,7 +352,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 
 To maintain complete technical transparency:
 1. **Storage Ingestion & Multi-Provider Architecture**:
-   Vedora supports **Cloudflare R2** directly through native S3-compatible multipart presigned uploads with zero egress fees. When Cloudflare R2 credentials (`R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET_NAME`) are supplied, uploads and HLS media route straight to R2. If cloud credentials are absent or in local development mode, Vedora automatically activates its built-in **Resilient Storage Provider Fallback**, assembling chunks in local storage (`services/storage_local/`) and streaming media through HTTP 206 Partial Content range requests.
+   New sessions use Cloudflare R2 when configured or local storage under `services/storage_local/`. Existing sessions stay pinned to their backend and bucket. Apply migrations through 0010 and expose `ETag` in bucket CORS before enabling uploads. See [rollout and recovery](docs/decisions/ADR-023-recoverable-uploads.md#deployment-and-incident-response).
 2. **Real FFmpeg Transcoding Worker**:
    The background transcode worker executes real FFmpeg and FFprobe binary pipelines (probed stream topology, upscaling prevention, H.264/AAC encoding, and RFC 8216 HLS master and variant playlist generation with playable `.ts` segments). Full technical documentation and verification logs are maintained in [docs/FFmpeg/README.md](docs/FFmpeg/README.md). Dedicated distributed GPU fleets remain on the roadmap for multi-node deployments.
 3. **Deployment Hosting**:

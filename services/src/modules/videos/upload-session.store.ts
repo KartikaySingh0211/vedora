@@ -7,6 +7,7 @@ import {
 } from '../../database/schema';
 
 type Tx = Parameters<Parameters<DrizzleDb['transaction']>[0]>[0];
+export type UploadSession = typeof sessions.$inferSelect;
 type Reservation = Pick<
   typeof sessions.$inferSelect,
   | 'video_id'
@@ -17,7 +18,26 @@ type Reservation = Pick<
   | 'bucket'
   | 'object_key'
   | 'expected_size'
->;
+> & { legacy?: boolean };
+
+export async function findSession(
+  tx: Tx,
+  userId: string,
+  lookup: { videoId: string } | { keyDigest: string },
+): Promise<UploadSession | undefined> {
+  const [session] = await tx
+    .select()
+    .from(sessions)
+    .where(
+      and(
+        eq(sessions.user_id, userId),
+        'videoId' in lookup
+          ? eq(sessions.video_id, lookup.videoId)
+          : eq(sessions.key_digest, lookup.keyDigest),
+      ),
+    );
+  return session;
+}
 
 // A candidate video and its reservation must share a transaction. On a duplicate
 // or conflict the caller must roll back any new candidate and read the winner
@@ -61,6 +81,7 @@ export async function reserveUpload(
       bucket,
       object_key,
       expected_size,
+      legacy: input.legacy,
     })
     .onConflictDoNothing()
     .returning({ id: sessions.video_id });
@@ -96,11 +117,16 @@ export async function claimUpload(
   tx: Tx,
   videoId: string,
   version: number,
+  completion?: { uploadId: string; digest: string },
 ): Promise<number | null> {
   if (!(await lockSession(tx, videoId))) return null;
   const [claim] = await tx
     .update(sessions)
     .set({
+      ...(completion && {
+        provider_upload_id: completion.uploadId,
+        completion_digest: completion.digest,
+      }),
       version: sql`${sessions.version} + 1`,
       lease_until: sql`clock_timestamp() + interval '60 seconds'`,
     })
@@ -109,6 +135,21 @@ export async function claimUpload(
         eq(sessions.video_id, videoId),
         eq(sessions.version, version),
         isNull(sessions.closed_at),
+        completion
+          ? and(
+              or(
+                eq(sessions.provider_upload_id, completion.uploadId),
+                and(
+                  eq(sessions.legacy, true),
+                  isNull(sessions.provider_upload_id),
+                ),
+              ),
+              or(
+                isNull(sessions.completion_digest),
+                eq(sessions.completion_digest, completion.digest),
+              ),
+            )
+          : undefined,
         or(
           isNull(sessions.lease_until),
           lte(sessions.lease_until, sql`clock_timestamp()`),
@@ -119,15 +160,75 @@ export async function claimUpload(
   return claim?.version ?? null;
 }
 
+// Save the provider ID before signing any URLs. A lost or late creation
+// response leaves a versioned, unbound intent for operator reconciliation.
+export async function bindUpload(
+  tx: Tx,
+  videoId: string,
+  version: number,
+  uploadId: string,
+): Promise<boolean> {
+  if (!(await lockSession(tx, videoId))) return false;
+  const [bound] = await tx
+    .update(sessions)
+    .set({ provider_upload_id: uploadId, lease_until: null })
+    .where(
+      and(
+        eq(sessions.video_id, videoId),
+        eq(sessions.version, version),
+        isNull(sessions.provider_upload_id),
+        isNull(sessions.closed_at),
+        gt(sessions.lease_until, sql`clock_timestamp()`),
+      ),
+    )
+    .returning({ id: sessions.video_id });
+  return Boolean(bound);
+}
+
+// A retry must present the same frozen completion, even when the provider
+// failed or the database application rolled back. Do not release a successor.
+export async function releaseCompletion(
+  tx: Tx,
+  videoId: string,
+  version: number,
+): Promise<void> {
+  await updateLiveClaim(tx, videoId, version, { lease_until: null });
+}
+
+export async function renewCompletion(
+  tx: Tx,
+  videoId: string,
+  version: number,
+): Promise<boolean> {
+  return updateLiveClaim(tx, videoId, version, {
+    lease_until: sql`clock_timestamp() + interval '60 seconds'`,
+  });
+}
+
 export async function closeUpload(
   tx: Tx,
   videoId: string,
   version: number,
 ): Promise<boolean> {
+  return updateLiveClaim(tx, videoId, version, {
+    closed_at: sql`clock_timestamp()`,
+    lease_until: null,
+  });
+}
+
+async function updateLiveClaim(
+  tx: Tx,
+  videoId: string,
+  version: number,
+  values: {
+    lease_until: ReturnType<typeof sql> | null;
+    closed_at?: ReturnType<typeof sql>;
+  },
+): Promise<boolean> {
   if (!(await lockSession(tx, videoId))) return false;
-  const [closed] = await tx
+  const [updated] = await tx
     .update(sessions)
-    .set({ closed_at: sql`clock_timestamp()`, lease_until: null })
+    .set(values)
     .where(
       and(
         eq(sessions.video_id, videoId),
@@ -137,7 +238,7 @@ export async function closeUpload(
       ),
     )
     .returning({ id: sessions.video_id });
-  return Boolean(closed);
+  return Boolean(updated);
 }
 
 // Only the inserting caller may increment the total in this transaction.

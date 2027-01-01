@@ -15,13 +15,14 @@ export class StorageUploadResponseDto {
 
   @ApiProperty({
     description: 'Upload session identifier',
-    example: 'upl_9f83a2bc4e61d852',
+    example: 'vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911',
   })
   uploadId: string;
 
   @ApiProperty({
     description: 'S3-compatible ETag checksum string generated for chunk',
-    example: '"mock-etag-1-1730000000000"',
+    example:
+      '"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"',
   })
   etag: string;
 }

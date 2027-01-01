@@ -2,117 +2,13 @@
   "openapi": "3.0.0",
   "paths": {
     "/api/v1/storage/mock-upload": {
-      "get": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_get",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "post": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_post",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
       "put": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_put",
+        "description": "Checks the session and exact part length, then returns a SHA-256 ETag. Only identical retries are accepted.",
+        "operationId": "StorageController_handleMockUpload_v1",
         "parameters": [
           {
             "name": "partNumber",
-            "required": false,
+            "required": true,
             "in": "query",
             "description": "1-indexed chunk part number",
             "schema": {
@@ -122,21 +18,30 @@
           },
           {
             "name": "uploadId",
-            "required": false,
+            "required": true,
             "in": "query",
             "description": "Multipart upload session ID",
             "schema": {
-              "example": "upl_9f83a2bc4e61d852",
+              "example": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911",
               "type": "string"
             }
           },
           {
             "name": "key",
-            "required": false,
+            "required": true,
             "in": "query",
             "description": "Object storage key path",
             "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
+              "example": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4",
+              "type": "string"
+            }
+          },
+          {
+            "name": "bucketId",
+            "required": true,
+            "in": "query",
+            "description": "Bucket bound to the local upload",
+            "schema": {
               "type": "string"
             }
           }
@@ -153,267 +58,7 @@
             }
           }
         },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "delete": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_delete",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "patch": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_patch",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "options": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_options",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "head": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_head",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
-        "tags": [
-          "Storage"
-        ]
-      },
-      "search": {
-        "description": "Accepts chunk binary streams, saves parts to local storage_local/chunks, updates upload registry, and returns S3-compliant ETag header.",
-        "operationId": "StorageController_handleMockUpload_search",
-        "parameters": [
-          {
-            "name": "partNumber",
-            "required": false,
-            "in": "query",
-            "description": "1-indexed chunk part number",
-            "schema": {
-              "example": "1",
-              "type": "string"
-            }
-          },
-          {
-            "name": "uploadId",
-            "required": false,
-            "in": "query",
-            "description": "Multipart upload session ID",
-            "schema": {
-              "example": "upl_9f83a2bc4e61d852",
-              "type": "string"
-            }
-          },
-          {
-            "name": "key",
-            "required": false,
-            "in": "query",
-            "description": "Object storage key path",
-            "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
-              "type": "string"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Chunk successfully saved and ETag generated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/StorageUploadResponseDto"
-                }
-              }
-            }
-          }
-        },
-        "summary": "Resilient storage endpoint for multipart chunk uploads in local development or provider fallback mode",
+        "summary": "Upload one part of a local multipart session",
         "tags": [
           "Storage"
         ]
@@ -430,7 +75,7 @@
             "in": "query",
             "description": "Storage key path of the video or manifest",
             "schema": {
-              "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4",
+              "example": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4",
               "type": "string"
             }
           },
@@ -438,7 +83,7 @@
             "name": "range",
             "in": "header",
             "description": "HTTP byte range for video seeking (e.g. bytes=0-1048575)",
-            "required": false,
+            "required": true,
             "schema": {
               "type": "string"
             }
@@ -452,7 +97,7 @@
             "description": "Partial content binary video stream corresponding to requested byte Range"
           },
           "307": {
-            "description": "Temporary redirect to demo video if local file is missing"
+            "description": "Temporary redirect to the configured R2 origin for a raw preview"
           },
           "400": {
             "description": "Key query parameter missing",
@@ -1141,7 +786,17 @@
       "post": {
         "description": "Creates a pending video record, acquires an atomic PostgreSQL advisory quota lock, reserves storage allowance (raw size + estimated transcoding overhead), and returns multipart presigned upload URLs.",
         "operationId": "VideoController_initVideo_v1",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "description": "Optional owner-scoped retry key. Use 1–255 visible ASCII characters excluding commas. Repeat the same initialization request to refresh part URLs before completion begins.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -1183,8 +838,28 @@
               }
             }
           },
+          "409": {
+            "description": "The key identifies another request or the session can no longer accept parts.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
           "413": {
             "description": "Video file size exceeds maximum single file ingestion limit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Upload initialization is pending or requires reconciliation. Retry with the same key.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1264,8 +939,28 @@
               }
             }
           },
+          "409": {
+            "description": "Session identity or completion evidence conflicts with the recorded upload.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "Upload completion JSON exceeds the 2 MiB limit.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
           "503": {
-            "description": "Another transaction holds the video lock. Retry completion later.",
+            "description": "Upload is busy or verification is unavailable. Retry with identical completion evidence.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2025,12 +1720,12 @@
           "uploadId": {
             "type": "string",
             "description": "Upload session identifier",
-            "example": "upl_9f83a2bc4e61d852"
+            "example": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911"
           },
           "etag": {
             "type": "string",
             "description": "S3-compatible ETag checksum string generated for chunk",
-            "example": "\"mock-etag-1-1730000000000\""
+            "example": "\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\""
           }
         },
         "required": [
@@ -2503,7 +2198,7 @@
             "type": "object",
             "description": "Storage key path of the raw source file in cloud storage",
             "nullable": true,
-            "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4"
+            "example": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4"
           },
           "bucketId": {
             "type": "object",
@@ -2644,12 +2339,12 @@
           "key": {
             "type": "string",
             "description": "Storage key path for the uploaded raw source video",
-            "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4"
+            "example": "raw/local/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4"
           },
           "uploadId": {
             "type": "string",
             "description": "Multipart upload session ID",
-            "example": "upl_9f83a2bc4e61d852"
+            "example": "vdr_upl_b16685fb-7536-415e-8ad2-7339e8124911"
           },
           "partSize": {
             "type": "number",
@@ -2715,7 +2410,7 @@
           "ETag": {
             "type": "string",
             "description": "ETag identifier returned by storage upon completing this chunk upload",
-            "example": "\"mock-etag-1-1730000000000\""
+            "example": "\"d41d8cd98f00b204e9800998ecf8427e\""
           }
         },
         "required": [
@@ -2735,7 +2430,7 @@
           "storageKey": {
             "type": "string",
             "description": "Storage object key assigned during initialization",
-            "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/raw.mp4"
+            "example": "raw/r2/3fa85f64-5717-4562-b3fc-2c963f66afa6.mp4"
           },
           "duration": {
             "type": "number",
@@ -2745,11 +2440,11 @@
           },
           "uploadId": {
             "type": "string",
-            "description": "Cloud storage multipart upload ID if using S3/R2 provider",
+            "description": "Exact multipart upload ID returned during initialization",
             "example": "upload_session_abc123"
           },
           "parts": {
-            "description": "List of completed part numbers and corresponding ETags",
+            "description": "All completed parts in sequential order, starting at 1, with their original ETags",
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/CompletedPartDto"
@@ -2759,7 +2454,9 @@
         "required": [
           "videoId",
           "storageKey",
-          "duration"
+          "duration",
+          "uploadId",
+          "parts"
         ]
       },
       "TranscoderWebhookDto": {
