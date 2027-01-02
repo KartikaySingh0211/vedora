@@ -999,7 +999,7 @@
             }
           },
           "409": {
-            "description": "Session identity or completion evidence conflicts with the recorded upload.",
+            "description": "Session identity, completion evidence or playlist ownership conflicts with the recorded upload.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1160,7 +1160,7 @@
         ]
       },
       "delete": {
-        "description": "Deletes video record, purges raw and transcoded assets from cloud storage, releases reserved storage quota, and updates parent playlist video counter.",
+        "description": "Deletes the video record, releases active storage quota and decrements a confirmed playlist membership. Records cleanup evidence for later processing. Physical objects may remain in storage.",
         "operationId": "VideoController_deleteVideo_v1",
         "parameters": [
           {
@@ -1204,6 +1204,26 @@
                 }
               }
             }
+          },
+          "409": {
+            "description": "Playlist membership, stored total or storage ownership requires review",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Deletion transaction unavailable. Retry later.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
           }
         },
         "security": [
@@ -1222,7 +1242,7 @@
     },
     "/api/v1/videos/{id}/retry": {
       "post": {
-        "description": "Reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.",
+        "description": "Rechecks storage capacity, reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.",
         "operationId": "VideoController_retryTranscode_v1",
         "parameters": [
           {
@@ -1248,7 +1268,7 @@
             }
           },
           "400": {
-            "description": "Video is not failed, the observed attempt changed or no new identity is available",
+            "description": "Video is not failed, the attempt changed, the source or a new identity is unavailable, or storage quota is exceeded for retry",
             "content": {
               "application/json": {
                 "schema": {

@@ -1,10 +1,20 @@
 # Vedora V2 progress
 
-Goals 1.1 and [1.2](plans/goal-1.2.md) are complete. [Goal 1.3](plans/goal-1.3.md) is in progress. Phases A and B are integrated. Phase C is authorized through publication and CI only. The other 13 goals are pending.
+Goals 1.1 and [1.2](plans/goal-1.2.md) are complete. [Goal 1.3](plans/goal-1.3.md) is in progress. Phases A–C are integrated. Phase D is authorized through publication and CI only. The other 13 goals are pending.
 
 ## Execution history
 
+### Goal 1.3 Phase D
+
+2027-01-02 — The owner authorized implementation through push and CI. A01 created `phase/v2-1.3-d-quota-deletion` from `feat/v2-1.3-crash-recovery` at [d9b1a2c](https://github.com/KartikaySingh0211/vedora/commit/d9b1a2c6bb0fc836e5103b7e648bc8e4596eb0b3) in `vedora-worktrees/v2-1.3-d-quota-deletion`. [ADR-025](../decisions/ADR-025-quota-deletion.md) defines the migration and operating boundary. [BUG-030](../bug-fixes/BUG-030-quota-deletion.md) traces C07–C09 and follow-ups.
+
+- **13D-P/T.** A02 owned reservation, membership, deletion, API annotations and migration 0012. A04 prepared the three specs in `d13-checks/tests` and regenerated OpenAPI after integration. A03 owned the 92-case workflow in `d13-checks/ci` and checked 28 invalid fixtures. A01 integrated the work. A02 corrected repeated store blocks and conflicting pending claims. A04 added collision and reuse assertions.
+- **13D-F/Q.** A04 passed 42 targeted, 392 backend, 92 lifecycle and 13 SDK cases and both builds. A01 verified the report, dashboard build and landing lint and build. A05 passed independent review with no critical or major findings. A01 retains minor 13D-Q1 for a consistent timeout policy. A06 synchronized operating, architecture, API and incident records.
+- **13D-R passed.** A04 repeated 392 backend, 13 SDK and 92 lifecycle tests and both builds. A01 verified the full report and checked for drift. See the [phase push workflow](https://github.com/KartikaySingh0211/vedora/actions/workflows/ci.yml?query=branch%3Aphase%2Fv2-1.3-d-quota-deletion+event%3Apush) for publication status. A01 restarted the isolated Redis fixture after a session interruption. Phase acceptance, integration and Phase E require separate approval.
+
 ### Goal 1.3 Phase C
+
+**Integration.** Following owner approval, [PR #16](https://github.com/KartikaySingh0211/vedora/pull/16) squash-merged [1f4d360](https://github.com/KartikaySingh0211/vedora/commit/1f4d36029a7187770101ad953c5c73e60fab0b13) as [d9b1a2c](https://github.com/KartikaySingh0211/vedora/commit/d9b1a2c6bb0fc836e5103b7e648bc8e4596eb0b3) into `feat/v2-1.3-crash-recovery`. All five jobs passed on [push](https://github.com/KartikaySingh0211/vedora/actions/runs/53196612702), [PR](https://github.com/KartikaySingh0211/vedora/actions/runs/53252326739) and [post-merge](https://github.com/KartikaySingh0211/vedora/actions/runs/53252583900). With cleanup approval A01 verified equal trees and 21 retained files, preserved a Git bundle in `c13-checks/retained-1f4d360`, synchronized the goal branch and removed four temporary worktrees and both phase refs. Existing primary work and backups were preserved.
 
 2027-01-01 to 2027-01-02 — The owner authorized Phase C through push and CI only. A01 created `phase/v2-1.3-c-artifact-publication` at [27af79a](https://github.com/KartikaySingh0211/vedora/commit/27af79a7cce031e791540fa83584532cd5ee8d74) from `feat/v2-1.3-crash-recovery` in `vedora-worktrees/v2-1.3-c-artifact-publication`. [ADR-024](../decisions/ADR-024-artifact-publication.md) records the implementation and deployment boundary. [BUG-029](../bug-fixes/BUG-029-artifact-publication.md) connects C04–C06 and the review findings to fixes and regression evidence.
 

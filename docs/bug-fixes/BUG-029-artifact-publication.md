@@ -1,6 +1,6 @@
 # BUG-029 — A delayed transcode could overwrite published playback
 
-2027-01-02 · A01–A06 · Transcoder, storage and playback · Critical · Resolved locally, acceptance pending
+2027-01-02 · A01–A06 · Transcoder, storage and playback · Critical · [Resolved and integrated](../v2/PROGRESS.md#goal-13-phase-c)
 
 ## 1. Symptoms and sanitized evidence
 

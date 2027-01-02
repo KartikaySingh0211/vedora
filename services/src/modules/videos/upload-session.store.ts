@@ -1,4 +1,5 @@
 import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
+import { CACHE_KEYS } from '../../common/cache-keys';
 import type { DrizzleDb } from '../../database/database.module';
 import {
   playlist_memberships as memberships,
@@ -19,6 +20,13 @@ type Reservation = Pick<
   | 'object_key'
   | 'expected_size'
 > & { legacy?: boolean };
+
+// All quota-changing paths acquire this before locking a video or playlist.
+export async function lockOwnerQuota(tx: Tx, userId: string): Promise<void> {
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext(${CACHE_KEYS.storageQuotaLock(userId)}))`,
+  );
+}
 
 export async function findSession(
   tx: Tx,

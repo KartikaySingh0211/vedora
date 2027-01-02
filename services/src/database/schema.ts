@@ -477,6 +477,35 @@ export const cleanup_intents = pgTable(
   ],
 );
 
+// A logical delete may remove the only record of an ambiguous legacy origin
+// or playlist count. These rows survive deletion and never authorize cleanup.
+export const video_deletion_reviews = pgTable(
+  'video_deletion_reviews',
+  {
+    video_id: uuid('video_id').primaryKey(),
+    user_id: text('user_id').notNull(),
+    playlist_id: uuid('playlist_id'),
+    bucket_id: text('bucket_id'),
+    storage_key: text('storage_key'),
+    master_m3u8_key: text('master_m3u8_key'),
+    membership_unverified: boolean('membership_unverified').notNull(),
+    storage_unverified: boolean('storage_unverified').notNull(),
+    captured_at: timestamp('captured_at', { withTimezone: true })
+      .default(sql`clock_timestamp()`)
+      .notNull(),
+  },
+  (t) => [
+    index('video_deletion_reviews_playlist_idx')
+      .on(t.user_id, t.playlist_id)
+      .where(sql`${t.membership_unverified}`),
+    check(
+      'video_deletion_reviews_reason_check',
+      sql`(${t.membership_unverified} OR ${t.storage_unverified})
+        AND (NOT ${t.membership_unverified} OR ${t.playlist_id} IS NOT NULL)`,
+    ),
+  ],
+);
+
 export type Video = typeof videos.$inferSelect;
 export type InsertVideo = typeof videos.$inferInsert;
 export type Playlist = typeof playlist.$inferSelect;

@@ -124,6 +124,8 @@ Defined in [`services/src/modules/playlist/dto/`](services/src/modules/playlist/
 
 ## 5. Video Ingestion & Catalog Models
 
+[Quota and deletion](../decisions/ADR-025-quota-deletion.md) retain the existing retry video and deletion confirmation shapes. A retry can return 400 for insufficient capacity. Deletion can return 409 for inconsistent evidence or 503 for transaction unavailability. A successful deletion confirms database removal only. Membership reports, cleanup intents and deletion reviews are internal.
+
 [Retry storage](../decisions/ADR-018-retry-storage.md) is internal. Video responses expose no retry deadline, dead-letter history or quarantine digest. [Guarded scheduling](../decisions/ADR-019-retry-scheduling.md) reuses the uploaded state while waiting. [Quarantine and retention](../decisions/ADR-020-dlq-operations.md) use internal tables only. Malformed deliveries have no attributed video or replay payload.
 
 Defined in [`services/src/modules/videos/dto/`](../../services/src/modules/videos/dto/).

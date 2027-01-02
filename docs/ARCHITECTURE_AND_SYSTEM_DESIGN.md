@@ -444,7 +444,7 @@ This diagram shows the enabled path. With the default setting, the worker retain
 
 ### Goal 1.3 A — Durable evidence
 
-[ADR-022](decisions/ADR-022-durable-evidence.md) defines five additive tables in migration 0009. Migration 0010 adds completion evidence and a legacy marker. Phase B writes upload sessions and membership. The remaining artifact and cleanup stores await integration.
+[ADR-022](decisions/ADR-022-durable-evidence.md) defines five additive tables in migration 0009. Migration 0010 adds completion evidence and a legacy marker. Phase B writes upload sessions and membership. Phase C publishes generations. Phase D adds deletion reviews in migration 0012.
 
 ```mermaid
 flowchart LR
@@ -456,7 +456,27 @@ flowchart LR
     K[Backend, bucket and key] -->|One open intent| C[Cleanup intents]
 ```
 
-The session, generation and intent retain video identity after deletion. Upload completion now commits membership and its playlist increment under the session fence. Generation publication and deletion still need separate guarded callers. [BUG-027](bug-fixes/BUG-027-claim-clock.md) explains the database clock rule.
+The session, generation and intent retain video identity after deletion. Upload completion now commits membership and its playlist increment under the session fence. The publisher guards promotion by execution identity. Deletion snapshots inventory before cascading membership removal. [BUG-027](bug-fixes/BUG-027-claim-clock.md) explains the database clock rule.
+
+### Goal 1.3 D — Reservation and deletion boundaries
+
+[ADR-025](decisions/ADR-025-quota-deletion.md) explains the common owner lock and [BUG-030](bug-fixes/BUG-030-quota-deletion.md) covers races and rollback. Completion increments only for new proof. Playlist deletion locks linked videos in ID order before detaching them. The following database work runs in one transaction per request.
+
+```mermaid
+flowchart TD
+    A[Owner quota lock] --> B[Lock existing video when needed]
+    B --> C{Operation}
+    C -->|Initialization or failed retry| D[Check active bytes plus reservation]
+    D -->|Fits| E[Reserve and resolve matching retry evidence if applicable]
+    D -->|Over cap| F[Reject without changing evidence]
+    C -->|Video deletion| G[Read membership and snapshot storage inventory]
+    G --> H[Write exact intents and flag uncertain references for review]
+    H --> I[Delete owned row with RETURNING]
+    I --> J[Decrement only confirmed membership]
+    J --> K[Commit or roll back on conflict]
+```
+
+Deletion releases active capacity at commit. The database transaction never calls the storage provider. Physical cleanup awaits Phase E.
 
 **Lifecycle verification**. [ADR-021](decisions/ADR-021-lifecycle-ci.md) isolates the test path from deployed queues. [BUG-026](bug-fixes/BUG-026-lifecycle-ci.md) ties R08 to the report assertions. A passing job supplies verification evidence. [Activation](v2/transcode-dlq-runbook.md#rollout-checks) requires separate approval.
 

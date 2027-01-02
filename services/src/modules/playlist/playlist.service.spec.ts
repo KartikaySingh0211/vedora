@@ -12,6 +12,9 @@ describe('PlaylistService', () => {
 
   const mockTx = {
     execute: jest.fn().mockResolvedValue([{}]),
+    orderBy: jest.fn().mockReturnThis(),
+    for: jest.fn().mockResolvedValue([]),
+    delete: jest.fn().mockReturnThis(),
     select: jest.fn().mockReturnThis(),
     from: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
@@ -202,7 +205,7 @@ describe('PlaylistService', () => {
   describe('deletePlaylist', () => {
     it('should delete playlist when owned by user', async () => {
       const userId = 'user_1';
-      mockDb.limit.mockResolvedValueOnce([
+      mockTx.returning.mockResolvedValueOnce([
         {
           id: 'p1',
           user_id: userId,
@@ -216,15 +219,21 @@ describe('PlaylistService', () => {
 
       const result = await service.deletePlaylist(userId, 'p1');
       expect(result).toEqual({ success: true, id: 'p1' });
-      expect(mockDb.delete).toHaveBeenCalled();
+      expect(mockTx.for).toHaveBeenCalledWith('update');
+      expect(mockTx.delete).toHaveBeenCalledTimes(1);
+      expect(mockTx.for.mock.invocationCallOrder[0]).toBeLessThan(
+        mockTx.delete.mock.invocationCallOrder[0],
+      );
+      expect(mockDb.delete).not.toHaveBeenCalled();
     });
 
     it('should throw NotFoundException when trying to delete another users playlist', async () => {
-      mockDb.limit.mockResolvedValueOnce([]); // Not found
+      mockTx.returning.mockResolvedValueOnce([]); // Owner-scoped DELETE matched no row
 
       await expect(
         service.deletePlaylist('attacker_id', 'p_victim'),
       ).rejects.toThrow(NotFoundException);
+      expect(mockTx.returning).toHaveBeenCalledTimes(1);
       expect(mockDb.delete).not.toHaveBeenCalled();
     });
   });
