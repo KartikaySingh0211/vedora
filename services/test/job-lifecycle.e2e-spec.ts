@@ -1,3 +1,5 @@
+import { PlaylistService } from '../src/modules/playlist/playlist.service';
+import { CACHE_KEYS } from '../src/common/cache-keys';
 import {
   StorageService,
   type ArtifactOrigin,
@@ -157,7 +159,7 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
     }
   });
 
-  async function migrateThrough(last = 11) {
+  async function migrateThrough(last = 12) {
     const source = join(__dirname, '../drizzle');
     const folder = mkdtempSync(join(tmpdir(), 'cycle-'));
     try {
@@ -202,6 +204,483 @@ integration('Transcode lifecycle on disposable PostgreSQL', () => {
       parts: [{ PartNumber: 1, ETag: 'a'.repeat(32) }],
       uploadId: 'multipart',
     });
+
+  describe('Goal 1.3 D', () => {
+    const db = () => drizzle(pool, { schema });
+    const playlists = () => new PlaylistService(db());
+    const playlist = async () =>
+      (
+        await pool.query(
+          "INSERT INTO playlist(user_id,name) VALUES ('owner','test') RETURNING id",
+        )
+      ).rows[0].id as string;
+    const init = (playlistId?: string, key: string = randomUUID()) =>
+      video.initVideo(
+        'owner',
+        { title: 'Video', slug: key, size: 100, playlistId },
+        key,
+      );
+    const finish = ({
+      video: row,
+      uploadData,
+    }: Awaited<ReturnType<typeof init>>) =>
+      video.completeVideo('owner', {
+        videoId: row.id,
+        storageKey: uploadData.key,
+        duration: 20,
+        uploadId: uploadData.uploadId,
+        parts: [{ PartNumber: 1, ETag: 'b'.repeat(32) }],
+      });
+    const failure = async (playlistId?: string) => {
+      const upload = await init(playlistId);
+      const id = upload.video.id;
+      await finish(upload);
+      await pool.query(
+        "UPDATE videos SET status='failed', last_error='invalid media' WHERE id=$1",
+        [id],
+      );
+      await pool.query(
+        "INSERT INTO transcode_dead_letters(video_id,attempt,cycle_attempt,origin,reason) VALUES($1,1,1,'worker','invalid_media')",
+        [id],
+      );
+      jest.mocked(worker.enqueueTranscodeJob).mockClear();
+      return id;
+    };
+    const letters = async () =>
+      (await pool.query('SELECT * FROM transcode_dead_letters')).rows;
+    const targets = async () =>
+      (
+        await pool.query(
+          'SELECT video_id,backend,bucket,object_key FROM cleanup_intents WHERE completed_at IS NULL',
+        )
+      ).rows;
+    const memberships = async () =>
+      (
+        await pool.query(
+          'SELECT video_id,playlist_id FROM playlist_memberships',
+        )
+      ).rows;
+    const total = async () =>
+      (await pool.query('SELECT total_videos FROM playlist')).rows[0]
+        .total_videos;
+
+    // Observe real waiters in this test's dedicated database before releasing the blocker.
+    const waitForLocks = async (count: number, advisory = false) => {
+      for (let i = 0; i < 200; i++) {
+        const waits = await pool.query(
+          "SELECT wait_event FROM pg_stat_activity WHERE datname=current_database() AND wait_event_type='Lock'",
+        );
+        if (
+          waits.rows.filter((row) => !advisory || row.wait_event === 'advisory')
+            .length === count
+        )
+          return;
+        await delay(10);
+      }
+      throw new Error('Expected ' + count + ' waiting PostgreSQL sessions');
+    };
+    const contend = async (operations: (() => Promise<unknown>)[]) => {
+      const blocker = await pool.connect();
+      try {
+        await blocker.query('BEGIN');
+        await blocker.query('SELECT pg_advisory_xact_lock(hashtext($1))', [
+          CACHE_KEYS.storageQuotaLock('owner'),
+        ]);
+        const outcomes = Promise.allSettled(operations.map((run) => run()));
+        try {
+          await waitForLocks(operations.length, true);
+        } finally {
+          await blocker.query('ROLLBACK');
+          await outcomes;
+        }
+        return outcomes;
+      } finally {
+        blocker.release();
+      }
+    };
+
+    let savedCap: string | undefined;
+    beforeEach(() => {
+      savedCap = process.env.MAX_USER_STORAGE_CAP_BYTES;
+      process.env.MAX_USER_STORAGE_CAP_BYTES = '340';
+      jest.spyOn(worker, 'enqueueTranscodeJob').mockResolvedValue(true);
+    });
+    afterEach(() => {
+      if (savedCap === undefined) delete process.env.MAX_USER_STORAGE_CAP_BYTES;
+      else process.env.MAX_USER_STORAGE_CAP_BYTES = savedCap;
+      jest.restoreAllMocks();
+    });
+
+    it('C07 serializes retry and init at the last 170 bytes of owner capacity', async () => {
+      await migrateThrough();
+      const id = await failure();
+      await init();
+      const before = await letters();
+      const outcomes = await contend([
+        () => video.retryTranscode(id, 'owner'),
+        () => init(),
+      ]);
+      expect(
+        outcomes.filter((result) => result.status === 'fulfilled'),
+      ).toHaveLength(1);
+      expect(outcomes).toContainEqual(
+        expect.objectContaining({
+          status: 'rejected',
+          reason: expect.objectContaining({
+            status: 400,
+            message: expect.stringMatching(/quota/i),
+          }),
+        }),
+      );
+      const active = await pool.query(
+        "SELECT sum(size+estimated_transcoded_size) AS bytes FROM videos WHERE status<>'failed'",
+      );
+      expect(active.rows[0].bytes).toBe('340');
+      const retried = outcomes[0].status === 'fulfilled';
+      expect((await read(id)).attempt).toBe(retried ? 2 : 1);
+      expect(worker.enqueueTranscodeJob).toHaveBeenCalledTimes(retried ? 1 : 0);
+      if (retried)
+        expect(await letters()).toMatchObject([
+          { replacement_attempt: 2, resolved_at: expect.any(Date) },
+        ]);
+      else expect(await letters()).toEqual(before);
+    });
+
+    it('C07 preserves the failure and open letter one byte over quota and accepts exact capacity', async () => {
+      await migrateThrough();
+      const id = await failure();
+      const other = await seed('uploaded', 0);
+      await pool.query("UPDATE videos SET user_id='other' WHERE id=$1", [
+        other,
+      ]);
+      const before = await read(id);
+      const open = await letters();
+      process.env.MAX_USER_STORAGE_CAP_BYTES = '169';
+      await expect(video.retryTranscode(id, 'other')).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(video.retryTranscode(id, 'owner')).rejects.toThrow(/quota/i);
+      expect(await read(id)).toEqual(before);
+      expect(await letters()).toEqual(open);
+      expect(worker.enqueueTranscodeJob).not.toHaveBeenCalled();
+      process.env.MAX_USER_STORAGE_CAP_BYTES = '170';
+      await video.retryTranscode(id, 'owner');
+      expect(await read(id)).toMatchObject({
+        status: 'uploaded',
+        attempt: 2,
+        cycle_attempt: 1,
+      });
+      expect(await letters()).toMatchObject([
+        { replacement_attempt: 2, resolved_at: expect.any(Date) },
+      ]);
+      expect(worker.enqueueTranscodeJob).toHaveBeenCalledTimes(1);
+    });
+
+    it('C08 decrements a counted failed member exactly once under two concurrent deletes', async () => {
+      await migrateThrough();
+      const pid = await playlist();
+      const sibling = await init(pid);
+      await finish(sibling);
+      const id = await failure(pid);
+      const raw = (await read(id)).storage_key;
+      await expect(video.deleteVideo('other', id)).rejects.toMatchObject({
+        status: 404,
+      });
+      expect(await total()).toBe(2);
+      expect(await targets()).toEqual([]);
+      const remove = () => video.deleteVideo('owner', id);
+      const outcomes = await contend([remove, remove]);
+      expect(outcomes).toContainEqual({
+        status: 'fulfilled',
+        value: { success: true, id },
+      });
+      expect(outcomes).toContainEqual({
+        status: 'rejected',
+        reason: expect.objectContaining({ status: 404 }),
+      });
+      expect(await total()).toBe(1);
+      expect(await memberships()).toEqual([
+        { playlist_id: pid, video_id: sibling.video.id },
+      ]);
+      expect(await read(id)).toBeUndefined();
+      expect(await letters()).toEqual([]);
+      expect(await targets()).toEqual([
+        { video_id: id, backend: 'r2', bucket: 'bucket', object_key: raw },
+      ]);
+    });
+
+    it('C08/C09 fences late completion while retaining the active upload identity and freeing quota', async () => {
+      await migrateThrough();
+      const pid = await playlist();
+      const sibling = await init(pid);
+      await finish(sibling);
+      jest.mocked(worker.enqueueTranscodeJob).mockClear();
+      const upload = await init(pid, 'in-flight');
+      const id = upload.video.id;
+      storage.finalizeUpload.mockImplementationOnce(async () => {
+        await video.deleteVideo('owner', id);
+      });
+      await expect(finish(upload)).rejects.toMatchObject({ status: 404 });
+      expect(await read(id)).toBeUndefined();
+      expect(await total()).toBe(1);
+      expect(await memberships()).toEqual([
+        { playlist_id: pid, video_id: sibling.video.id },
+      ]);
+      expect(worker.enqueueTranscodeJob).not.toHaveBeenCalled();
+      expect(await targets()).toEqual([
+        {
+          video_id: id,
+          backend: 'r2',
+          bucket: 'bucket',
+          object_key: upload.uploadData.key,
+        },
+      ]);
+      const session = await pool.query(
+        'SELECT * FROM upload_sessions WHERE video_id=$1',
+        [id],
+      );
+      expect(session.rows).toMatchObject([
+        {
+          provider_upload_id: upload.uploadData.uploadId,
+          completion_digest: expect.any(String),
+          object_key: upload.uploadData.key,
+        },
+      ]);
+      await expect(init(pid, 'in-flight')).rejects.toMatchObject({
+        status: 409,
+      });
+      await expect(init(pid)).resolves.toBeDefined();
+    });
+
+    it('C09 waits for promotion, captures published and staged inventory and fences replay after deletion', async () => {
+      await migrateThrough();
+      const upload = await init();
+      await finish(upload);
+      const id = upload.video.id;
+      await pool.query(
+        "UPDATE videos SET status='processing',enqueue_state='processing' WHERE id=$1",
+        [id],
+      );
+      const origin: ArtifactOrigin = {
+        backend: 'local',
+        bucket: 'vedora-local',
+      };
+      const input = { video_id: id, attempt: 1, ...origin };
+      const assets = ['master.m3u8', '720p/index.m3u8', '720p/0.ts'].map(
+        (relative_path) => ({
+          relative_path,
+          size: 1n,
+          sha256: 'a'.repeat(64),
+        }),
+      );
+      const staged = await db().transaction((tx) =>
+        stageGeneration(tx, input, assets),
+      );
+      const receipt = await db().transaction((tx) =>
+        stagePublication(tx, input, assets, {
+          totalDuration: 4,
+          renditions: ['720p'],
+        }),
+      );
+      let deletion!: Promise<PromiseSettledResult<unknown>[]>;
+      await db().transaction(async (tx) => {
+        expect(await publishGeneration(tx, receipt, origin)).toBe(true);
+        deletion = Promise.allSettled([video.deleteVideo('owner', id)]);
+        await waitForLocks(1);
+      });
+      expect(await deletion).toEqual([
+        { status: 'fulfilled', value: { id, success: true } },
+      ]);
+      const expected = [
+        {
+          video_id: id,
+          backend: 'r2',
+          bucket: 'bucket',
+          object_key: upload.uploadData.key,
+        },
+        ...[staged, receipt.generationId].flatMap((generation) =>
+          assets.map((asset) => ({
+            video_id: id,
+            ...origin,
+            object_key: ['videos', id, generation, asset.relative_path].join(
+              '/',
+            ),
+          })),
+        ),
+      ];
+      const actual = await targets();
+      expect(actual).toHaveLength(expected.length);
+      expect(actual).toEqual(expect.arrayContaining(expected));
+      expect(
+        await db().transaction((tx) => publishGeneration(tx, receipt, origin)),
+      ).toBe(false);
+      expect(await read(id)).toBeUndefined();
+      expect(await targets()).toEqual(expect.arrayContaining(expected));
+    });
+
+    it('C08/C09 rolls back deletion evidence, cascades and count on a deferred transaction failure', async () => {
+      await migrateThrough();
+      const pid = await playlist();
+      const id = await failure(pid);
+      const snapshot = async () => ({
+        video: await read(id),
+        memberships: await memberships(),
+        letters: await letters(),
+        sessions: (await pool.query('SELECT * FROM upload_sessions')).rows,
+        total: await total(),
+        intents: await targets(),
+        reviews: (await pool.query('SELECT * FROM video_deletion_reviews'))
+          .rows,
+      });
+      const before = await snapshot();
+      await pool.query(`CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS $$
+         BEGIN RAISE EXCEPTION 'forced rollback'; END $$;
+         CREATE CONSTRAINT TRIGGER refuse_delete AFTER DELETE ON videos
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()`);
+      await expect(video.deleteVideo('owner', id)).rejects.toMatchObject({
+        status: 503,
+      });
+      expect(await snapshot()).toEqual(before);
+      await pool.query('DROP TRIGGER refuse_delete ON videos');
+      await pool.query('UPDATE playlist SET total_videos=0');
+      const drift = await snapshot();
+      await expect(video.deleteVideo('owner', id)).rejects.toMatchObject({
+        status: 409,
+      });
+      expect(await snapshot()).toEqual(drift);
+      await pool.query('UPDATE playlist SET total_videos=1');
+
+      // A pending claim on another video must survive a conflicting delete.
+      const raw = before.video.storage_key;
+      const pending = async (ownerId: string) => {
+        await pool.query(
+          `INSERT INTO cleanup_intents(video_id,backend,bucket,object_key,version,lease_until)
+           VALUES($1,'r2','bucket',$2,3,clock_timestamp()+interval '1 minute')`,
+          [ownerId, raw],
+        );
+      };
+      const intents = async () =>
+        (
+          await pool.query(
+            'SELECT * FROM cleanup_intents ORDER BY created_at,id',
+          )
+        ).rows;
+      const other = randomUUID();
+      await pending(other);
+      const collision = await snapshot();
+      const claimed = await intents();
+      await expect(video.deleteVideo('owner', id)).rejects.toMatchObject({
+        status: 409,
+        message: 'Storage ownership requires review',
+      });
+      expect(await snapshot()).toEqual(collision);
+      expect(await intents()).toEqual(claimed);
+
+      // Completed history must remain intact. A same-video claim is idempotent.
+      await pool.query(
+        'UPDATE cleanup_intents SET lease_until=NULL,completed_at=clock_timestamp() WHERE video_id=$1',
+        [other],
+      );
+      await pending(id);
+      const history = await intents();
+      await expect(video.deleteVideo('owner', id)).resolves.toEqual({
+        success: true,
+        id,
+      });
+      expect(await total()).toBe(0);
+      expect(await targets()).toHaveLength(1);
+      expect(await intents()).toEqual(history);
+    });
+
+    it('C08/C09 upgrades 0011 without rewriting legacy totals, reports drift and preserves ambiguous evidence', async () => {
+      await migrateThrough(11);
+      const pid = await playlist();
+      const id = await seed('uploaded', 0, pid);
+      await pool.query(
+        "UPDATE videos SET master_m3u8_key='legacy/master.m3u8' WHERE id=$1",
+        [id],
+      );
+      await pool.query('UPDATE playlist SET total_videos=5');
+      const before = await read(id);
+      const original = (await pool.query('SELECT * FROM playlist')).rows;
+      await migrateThrough();
+      await migrateThrough();
+      const report = () => playlists().reportMembershipDrift('owner');
+      const expected = [
+        {
+          playlistId: pid,
+          storedTotal: 5,
+          countedTotal: 0,
+          unverifiedTotal: 1,
+          needsReview: true,
+        },
+      ];
+      expect(await playlists().reportMembershipDrift('other')).toEqual([]);
+      expect(await report()).toEqual(expected);
+      expect(await read(id)).toEqual(before);
+      expect((await pool.query('SELECT * FROM playlist')).rows).toEqual(
+        original,
+      );
+      expect(
+        (await pool.query('SELECT * FROM video_deletion_reviews')).rows,
+      ).toEqual([]);
+      await video.deleteVideo('owner', id);
+      expect(await report()).toEqual(expected);
+      expect(await total()).toBe(5);
+      expect(await targets()).toEqual([]);
+      expect(
+        (await pool.query('SELECT * FROM video_deletion_reviews')).rows,
+      ).toMatchObject([
+        {
+          video_id: id,
+          user_id: 'owner',
+          playlist_id: pid,
+          storage_key: 'raw.mp4',
+          bucket_id: 'bucket',
+          master_m3u8_key: 'legacy/master.m3u8',
+          membership_unverified: true,
+          storage_unverified: true,
+        },
+      ]);
+    });
+
+    it('C08 serializes playlist deletion with completion and detaches existing members safely', async () => {
+      await migrateThrough();
+      const pid = await playlist();
+      const sibling = await init(pid);
+      await finish(sibling);
+      const pending = await init(pid);
+      await expect(
+        playlists().deletePlaylist('other', pid),
+      ).rejects.toMatchObject({ status: 404 });
+      expect(await playlists().reportMembershipDrift('owner')).toEqual([
+        {
+          playlistId: pid,
+          storedTotal: 1,
+          countedTotal: 1,
+          unverifiedTotal: 0,
+          needsReview: false,
+        },
+      ]);
+      storage.finalizeUpload.mockImplementationOnce(async () => {
+        const outcomes = await contend([
+          () => playlists().deletePlaylist('owner', pid),
+        ]);
+        expect(outcomes).toEqual([
+          { status: 'fulfilled', value: { success: true, id: pid } },
+        ]);
+      });
+      await finish(pending);
+      expect(await memberships()).toEqual([]);
+      expect(await playlists().reportMembershipDrift('owner')).toEqual([]);
+      for (const upload of [sibling, pending])
+        expect(await read(upload.video.id)).toMatchObject({
+          status: 'uploaded',
+          playlist_id: null,
+        });
+      expect(await targets()).toEqual([]);
+    });
+  });
 
   describe('Goal 1.3 C', () => {
     const origin: ArtifactOrigin = { backend: 'local', bucket: 'vedora-local' };

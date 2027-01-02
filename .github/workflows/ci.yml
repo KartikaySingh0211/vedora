@@ -118,20 +118,22 @@ jobs:
           }
 
           // Update these counts alongside intentional changes to the suite.
-          const expected = { total: 84, redis: 41, phaseE: 9, goal13A: 8, goal13B: 8, goal13C: 8 };
+          const expected = { total: 92, redis: 41, phaseE: 9, goal13A: 8, goal13B: 8, goal13C: 8, goal13D: 8 };
           const cases = report.testResults[0].assertionResults;
           const redis = cases.filter(test => test.ancestorTitles.includes('handoff recovery with disposable Redis'));
           const phaseE = redis.filter(test => test.ancestorTitles.includes('Goal 1.2 E'));
           const goal13A = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 A'));
           const goal13B = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 B'));
           const goal13C = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 C'));
+          const goal13D = cases.filter(test => test.ancestorTitles.includes('Goal 1.3 D'));
           assert.ok(goal13A.every(test => !redis.includes(test)));
           assert.ok(goal13B.every(test => !redis.includes(test) && !goal13A.includes(test)));
           assert.ok(goal13C.every(test => !redis.includes(test) && !goal13A.includes(test) && !goal13B.includes(test)));
+          assert.ok(goal13D.every(test => !redis.includes(test) && !goal13A.includes(test) && !goal13B.includes(test) && !goal13C.includes(test)));
           assert.equal(report.numTotalTests, expected.total);
           assert.equal(report.numPassedTests, expected.total);
           assert.ok(cases.every(test => test.status === 'passed'));
-          const actual = { total: cases.length, redis: redis.length, phaseE: phaseE.length, goal13A: goal13A.length, goal13B: goal13B.length, goal13C: goal13C.length };
+          const actual = { total: cases.length, redis: redis.length, phaseE: phaseE.length, goal13A: goal13A.length, goal13B: goal13B.length, goal13C: goal13C.length, goal13D: goal13D.length };
           assert.deepEqual(actual, expected);
           console.log('Verified lifecycle cases', actual);
           NODE

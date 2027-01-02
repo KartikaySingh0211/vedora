@@ -85,6 +85,13 @@
       "when": 1798790532173,
       "tag": "0011_artifact_publication",
       "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "7",
+      "when": 1798867937012,
+      "tag": "0012_video_deletion_reviews",
+      "breakpoints": true
     }
   ]
 }

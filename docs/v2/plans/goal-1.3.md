@@ -1,6 +1,6 @@
 # Goal 1.3 — Crash recovery, idempotency and data consistency
 
-Revision 1 · 2026-12-31 · **Plan approved. Phases A and B integrated. Phase C authorized through publication and CI only.**
+Revision 1 · 2026-12-31 · **Plan approved. Phases A–C integrated. Phase D authorized through publication and CI only.**
 
 Code baseline [0e8a28a](https://github.com/KartikaySingh0211/vedora/commit/0e8a28ac2494c14b0f6a3d7294aa82b525ee4975), unchanged by [Goal 1.2 completion records](https://github.com/KartikaySingh0211/vedora/commit/5527e9f2afd12ee46ed0197c7a0650c8c3f9220f). A01 reviewed recovery and integrated two independent read-only audits of storage and database transitions. These are code findings and possible failure sequences. No production incident, live bucket inspection or crash experiment is claimed.
 
@@ -10,7 +10,7 @@ After a restart, determine what happened from durable evidence. Publish one veri
 
 ## Finding register
 
-Paths below start at `services/src`. V means `modules/videos/video.service.ts`, T means `modules/transcoder/transcoder.service.ts`, S means `infra/storage/storage.service.ts`. The audit opened all findings. Phase A supplies storage for C01 and C09. Phase B addresses C01–C03. Phase C addresses C04–C06. The broader C09 work remains open. Phase letters identify the correction and its verification owner.
+Paths below start at `services/src`. V means `modules/videos/video.service.ts`, T means `modules/transcoder/transcoder.service.ts`, S means `infra/storage/storage.service.ts`. The audit opened all findings. Phase A supplies storage for C01 and C09. Phase B addresses C01–C03. Phase C addresses C04–C06. Phase D addresses C07–C08 and the capture side of C09. Provider cleanup remains open for E. Phase letters identify the correction and its verification owner.
 
 | ID | Evidence, cause and consequence | Proposed correction |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ Paths below start at `services/src`. V means `modules/videos/video.service.ts`, 
 | C06 | Player settings service 137–168 returns the master URL or raw preview. Storage controller 183–257 serves direct paths and can substitute raw content for a missing manifest. S 383–421, 516–532 separates local and CDN delivery. A DB pointer alone cannot restrict direct CDN reads. | C. Verify nested playback and origin isolation. Never substitute raw bytes for a generation manifest. |
 | C07 | V 106–130 excludes failed videos from active quota. V 447–479 reactivates them without the initialization quota lock. Concurrent retry and init can overbook capacity. | D. Apply the same capacity decision under the same owner lock before reactivation. |
 | C08 | V 379–386 increments playlist count on completion. V 556–581 skips failed deletions and decrements from a prior read before unchecked removal. Duplicate delete or a completion race can drift the count displayed by playlist.service.ts 45. | D. Persist membership evidence and adjust only from a winning mutation. Reconcile legacy drift explicitly. |
-| C09 | V 548–584 removes the row without durable object disposal. S 537–567 can report success after deletion errors. Hard termination bypasses T 818–826 cleanup. | A/E. Preserve independent cleanup evidence, fence deletion against promotion and retry uncertain outcomes. Hand off local scratch policy to 1.4. |
+| C09 | V 548–584 removes the row without durable object disposal. S 537–567 can report success after deletion errors. Hard termination bypasses T 818–826 cleanup. | A/D/E. Preserve independent cleanup evidence, fence deletion against promotion and retry uncertain outcomes. Hand off local scratch policy to 1.4. |
 | C10 | T 166–167, 1168–1203, 1375 onward pages DB rows but scans whole Redis lists. Pending recovery needs a usable source. Null leases do not satisfy expiry. A failed list read can look empty. Ambiguous rows and long scans can recur indefinitely. | E. Diagnose blocked rows, preserve uncertain ownership and bound reconciliation. Track inherited A-Q3 separately from throughput optimization. |
 | C11 | [Lifecycle tests](../../../services/test/job-lifecycle.e2e-spec.ts) cover guarded races, mocked provider completion and injected interruptions. They do not kill an application process or demonstrate cross-store recovery. | F. Prove the contract across independent processes and persistent test storage. |
 
@@ -73,6 +73,8 @@ Depends on B/C. A02 owns V, session and artifact stores and `modules/playlist/pl
 
 Race two deletes, delete against completion and promotion, and retry against initialization at the capacity boundary. Require one decrement, no overbooking, no resurrection and intact evidence on rollback. Risk is lock contention. Pause affected mutations, retain intents and reconcile before reverting. No automatic historical rewrite.
 
+**Phase D evidence.** [ADR-025](../../decisions/ADR-025-quota-deletion.md) records the lock order, migration 0012 and the independent review table. [BUG-030](../../bug-fixes/BUG-030-quota-deletion.md) covers C07–C09, 13D-P1/P2, API corrections and minor 13D-Q1. A01 owns follow-up on the lock timeout policy. The owner approved Phase C integration and cleanup, then Phase D through publication and CI. See [progress](../PROGRESS.md#goal-13-phase-d) for ownership and verification.
+
 ### E — Recovery and safe cleanup (C09–C10)
 
 Depends on A–D. A02 owns both stores, S, T, `modules/transcoder/transcoder.processor.ts` and `infra/redis/redis.service.ts`. A04 owns lifecycle and storage specs. Start with dry-run reports. Use batches of 50, persistent cursors, overlap guards, retry backoff and explicit unavailable results. Never infer absence from a partial queue page. Reconcile pending sessions, stale claims and abandoned generations. Route missing sources or ambiguous legacy leases to review. Preserve retry deadlines, live owners and same-attempt delivery. Keep the current replay guard.
@@ -88,7 +90,7 @@ Depends on A–E. A04 owns `/services/test/job-lifecycle.e2e-spec.ts`, proposed 
 Run from repository root with isolated generated outputs and CI test settings.
 
 - U runs `npm --prefix services test -- --runInBand` with targeted specs for each phase.
-- I runs `npm --prefix services run test:e2e -- --runInBand --runTestsByPath test/job-lifecycle.e2e-spec.ts` with both disposable loopback URLs. Add the crash suite in F. Verify Jest report totals, no skips, TODOs or runtime errors. Update the workflow count contract alongside intentional additions, with A03 owning that change. Phase C requires 84 passes with eight C cases disjoint from Redis, A and B. Phase B required 76 passes, adding eight Goal 1.3 B cases outside Redis and disjoint from A. The Phase A gate required 68 passes. It preserves the original 60 including 41 Redis and nine Goal 1.2 E cases and adds eight Goal 1.3 A cases outside Redis.
+- I runs `npm --prefix services run test:e2e -- --runInBand --runTestsByPath test/job-lifecycle.e2e-spec.ts` with both disposable loopback URLs. Add the crash suite in F. Verify Jest report totals, no skips, TODOs or runtime errors. Update the workflow count contract alongside intentional additions, with A03 owning that change. Phase D requires 92 passes including eight D cases disjoint from Redis and A–C. Phase C required 84 passes with eight C cases disjoint from Redis, A and B. Phase B required 76 passes, adding eight Goal 1.3 B cases outside Redis and disjoint from A. The Phase A gate required 68 passes. It preserves the original 60 including 41 Redis and nine Goal 1.2 E cases and adds eight Goal 1.3 A cases outside Redis.
 - G runs `npm --prefix services run build`, `npm --prefix sdks/vedora-sdk run build`, `npm --prefix sdks/vedora-sdk test`, `npm --prefix apps/main-dashboard run build`, `npm --prefix apps/landing-page run lint`, `npm --prefix apps/landing-page run build` and `git diff --check`. Check generated OpenAPI and SDK compatibility when contracts change. Use disposable test credentials limited to isolated fixtures. Never connect test jobs to production or paid services.
 
 Baseline only. During Goal 1.2 documentation publication, 362 backend and 11 SDK tests passed, plus SDK and app builds and landing lint. Existing A-T1 diagnostics remain tracked. The [documentation push](https://github.com/KartikaySingh0211/vedora/actions/runs/52932666965) passed all five jobs. At audit time no proposed behavior had been implemented or verified.

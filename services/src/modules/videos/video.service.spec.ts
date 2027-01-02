@@ -81,7 +81,7 @@ describe('VideoService', () => {
   });
   const mockTx = {
     for: jest.fn(),
-    execute: jest.fn().mockResolvedValue([{}]),
+    execute: jest.fn().mockResolvedValue({ rows: [] }),
     select: jest.fn().mockReturnThis(),
     from: jest.fn().mockReturnThis(),
     where: jest.fn().mockReturnThis(),
@@ -341,7 +341,9 @@ describe('VideoService', () => {
         attempt: 1,
         cycle_attempt: 1,
       };
-      mockTx.returning.mockResolvedValueOnce([updatedDbVideo]);
+      mockTx.returning
+        .mockResolvedValueOnce([updatedDbVideo])
+        .mockResolvedValueOnce([{ id: sampleDbVideo.playlist_id }]);
 
       const result = await service.completeVideo('user_1', {
         ...receipt,
@@ -396,18 +398,46 @@ describe('VideoService', () => {
   describe('deleteVideo', () => {
     it('should delete video and decrement playlist count if uploaded', async () => {
       const uploadedVideo = { ...sampleDbVideo, status: 'uploaded' as const };
-      mockTx.where.mockResolvedValueOnce([uploadedVideo]);
-      mockTx.delete.mockReturnValue({
-        where: jest.fn().mockResolvedValue([{ id: 'vid-uuid-1' }]),
-      });
+      mockTx.for
+        .mockResolvedValueOnce([uploadedVideo])
+        .mockResolvedValueOnce([{ playlist_id: uploadedVideo.playlist_id }]);
+      mockTx.returning
+        .mockResolvedValueOnce([{ id: uploadedVideo.id }])
+        .mockResolvedValueOnce([{ id: uploadedVideo.playlist_id }]);
 
       const result = await service.deleteVideo('user_1', 'vid-uuid-1');
       expect(result.success).toBe(true);
       expect(result.id).toBe('vid-uuid-1');
+      expect(mockTx.update).toHaveBeenCalledTimes(1);
+      expect(mockTx.returning.mock.invocationCallOrder[0]).toBeLessThan(
+        mockTx.update.mock.invocationCallOrder[0],
+      );
+    });
+
+    it('does not decrement when the owner-scoped delete returns no row', async () => {
+      mockTx.for
+        .mockResolvedValueOnce([{ ...sampleDbVideo, status: 'failed' }])
+        .mockResolvedValueOnce([{ playlist_id: sampleDbVideo.playlist_id }]);
+      mockTx.returning.mockResolvedValueOnce([]);
+      await expect(
+        service.deleteVideo('user_1', sampleDbVideo.id),
+      ).rejects.toThrow(NotFoundException);
+      expect(mockTx.update).not.toHaveBeenCalled();
+    });
+
+    it('refuses a mismatched membership before deleting evidence', async () => {
+      mockTx.for
+        .mockResolvedValueOnce([sampleDbVideo])
+        .mockResolvedValueOnce([{ playlist_id: 'other' }]);
+      await expect(
+        service.deleteVideo('user_1', sampleDbVideo.id),
+      ).rejects.toMatchObject({ status: 409 });
+      expect(mockTx.delete).not.toHaveBeenCalled();
+      expect(mockTx.update).not.toHaveBeenCalled();
     });
 
     it('should throw NotFoundException if video to delete is not found', async () => {
-      mockTx.where.mockResolvedValueOnce([]);
+      mockTx.for.mockResolvedValueOnce([]);
       await expect(
         service.deleteVideo('user_1', 'vid-missing'),
       ).rejects.toThrow(NotFoundException);
@@ -415,15 +445,31 @@ describe('VideoService', () => {
   });
 
   describe('retryTranscode', () => {
+    function lockedFailure(failed: { id: string }) {
+      mockTx.for.mockResolvedValueOnce([failed]);
+      mockTx.where.mockReturnValueOnce(mockTx).mockResolvedValueOnce([]);
+    }
+
+    it('declines a missing retry source before writes or dispatch', async () => {
+      mockTx.for.mockResolvedValueOnce([
+        { ...sampleDbVideo, status: 'failed', attempt: 1, storage_key: ' ' },
+      ]);
+      await expect(
+        service.retryTranscode(sampleDbVideo.id, 'user_1'),
+      ).rejects.toThrow(/source/i);
+      expect(mockTx.update).not.toHaveBeenCalled();
+      expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
+    });
+
     it('should throw NotFoundException if video does not exist or belongs to another user', async () => {
-      mockDb.limit.mockResolvedValueOnce([]);
+      mockTx.for.mockResolvedValueOnce([]);
       await expect(
         service.retryTranscode('vid-missing', 'user_1'),
       ).rejects.toThrow(NotFoundException);
     });
 
     it('should throw BadRequestException if video status is not failed', async () => {
-      mockDb.limit.mockResolvedValueOnce([
+      mockTx.for.mockResolvedValueOnce([
         { ...sampleDbVideo, status: 'ready' },
       ]);
       await expect(
@@ -433,7 +479,7 @@ describe('VideoService', () => {
 
     it('does not resolve an open letter or publish when another retry wins', async () => {
       const failed = { ...sampleDbVideo, status: 'failed', attempt: 6 };
-      mockDb.limit.mockResolvedValueOnce([failed]);
+      lockedFailure(failed);
       mockTx.returning.mockResolvedValueOnce([]);
       await expect(service.retryTranscode(failed.id, failed.user_id)).rejects.toThrow(
         BadRequestException,
@@ -452,7 +498,7 @@ describe('VideoService', () => {
         storage_key: 'current-source.mp4',
         last_error: null,
       };
-      mockDb.limit.mockResolvedValueOnce([failed]);
+      lockedFailure(failed);
       mockTx.returning
         .mockResolvedValueOnce([replacement])
         .mockResolvedValueOnce([{ id: failed.id }]);
@@ -471,7 +517,7 @@ describe('VideoService', () => {
 
     it('does not publish if resolving the terminal attempt fails', async () => {
       const failed = { ...sampleDbVideo, status: 'failed', attempt: 3 };
-      mockDb.limit.mockResolvedValueOnce([failed]);
+      lockedFailure(failed);
       mockTx.returning
         .mockResolvedValueOnce([{ ...failed, status: 'uploaded', attempt: 4 }])
         .mockRejectedValueOnce(new Error('resolution unavailable'));
@@ -492,7 +538,7 @@ describe('VideoService', () => {
         last_error: null,
       };
 
-      mockDb.limit.mockResolvedValueOnce([failedVideo]);
+      lockedFailure(failedVideo);
       mockTx.returning.mockResolvedValueOnce([resetVideo]).mockResolvedValueOnce([]);
       expect(mockTranscoderService.enqueueTranscodeJob).not.toHaveBeenCalled();
 

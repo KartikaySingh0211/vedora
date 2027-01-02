@@ -1,6 +1,6 @@
 # ADR-024 — Publish one verified HLS generation
 
-2027-01-02 · [Goal 1.3 C](../v2/plans/goal-1.3.md) · Implemented on the phase branch, acceptance pending
+2027-01-02 · [Goal 1.3 C](../v2/plans/goal-1.3.md) · [Integrated into Goal 1.3](../v2/PROGRESS.md#goal-13-phase-c)
 
 ## Context and decision
 

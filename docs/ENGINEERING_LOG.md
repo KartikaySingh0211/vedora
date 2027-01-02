@@ -1750,6 +1750,12 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.3 Phase D
+
+2027-01-02 — After [Phase C integration and cleanup](v2/PROGRESS.md#goal-13-phase-c), A02 added shared capacity admission to the video service and upload session store, guarded playlist changes and preserved deletion inventory in the artifact store. Migration 0012, its journal and snapshot and the database schema add independent review evidence. [ADR-025](decisions/ADR-025-quota-deletion.md) explains why ambiguous counts remain unchanged. [BUG-030](bug-fixes/BUG-030-quota-deletion.md) connects each problem to its correction, tests and remaining exposure. Controller annotations and OpenAPI now describe logical removal and capacity denial.
+
+A01 integrated A04's video, playlist and lifecycle specs and A03's workflow assertions. The targeted 42 tests passed. Backend 392, lifecycle 92 and SDK 13 passed, along with all four builds and landing lint. A05 passed with a minor lock timeout follow-up. A06 synchronized the [API](api-docs/README.md), [architecture](ARCHITECTURE_AND_SYSTEM_DESIGN.md), [operating procedure](v2/transcode-dlq-runbook.md#review-playlist-and-deletion-evidence) and [phase record](v2/PROGRESS.md#goal-13-phase-d). No deployment, physical cleanup or historical repair.
+
 ## Goal 1.3 Phase C
 
 2027-01-02 — After [Phase B integration](v2/PROGRESS.md#goal-13-phase-b), A01 integrated C04–C06 to prevent stale overwrites, conflicting signed results and premature playback. [ADR-024](decisions/ADR-024-artifact-publication.md) describes guarded publication and private origin requirements. [BUG-029](bug-fixes/BUG-029-artifact-publication.md) details the PostgreSQL race, parser and legacy fixes, test corrections and Swagger repair.

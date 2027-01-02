@@ -322,11 +322,11 @@ Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts) and [`Upl
   }
   ```
 - **200** returns the video after verified storage and the database commit. An exact replay returns its current state without a second count or dispatch. The sample shows one part. A 100 MiB video requires all 20 entries.
-- **400** indicates malformed input. **409** indicates conflicting identity, evidence or state. **413** indicates JSON above 2 MiB. **503** can indicate contention, an expired claim or unavailable verification. Back off and replay the exact original completion request. Never infer success from a timeout.
+- **400** indicates malformed input. **409** indicates conflicting identity, completion evidence, playlist ownership or state. **413** indicates JSON above 2 MiB. **503** can indicate contention, an expired claim or unavailable verification. Back off and replay the exact original completion request. Never infer success from a timeout.
 
 #### `POST /api/v1/videos/:id/retry`
 
-The owner may retry a failed video. A 200 response returns the reserved video with queue delivery potentially pending. A 400 indicates an ineligible state, a changed attempt including a concurrent retry winner, an absent or whitespace-only storage key, or exhausted identity space. Refresh status before taking further action. A missing or foreign video yields 404. [ADR-014](../decisions/ADR-014-job-cycle.md) explains why a new processing cycle can begin above attempt three.
+The owner may retry a failed video. A 200 response returns the reserved video with queue delivery potentially pending. A 400 indicates an ineligible state, a changed attempt including a concurrent retry winner, an absent or whitespace-only storage key, exhausted identity space or insufficient active storage capacity. A quota refusal leaves the failed attempt and open history unchanged. Free capacity before retrying. Refresh status before taking further action. A missing or foreign video yields 404. [ADR-014](../decisions/ADR-014-job-cycle.md) explains why a new processing cycle can begin above attempt three.
 
 [Automatic scheduling](../decisions/ADR-019-retry-scheduling.md) defaults off. An uploaded video awaiting a deadline remains ineligible for owner retry (400). A successful retry starts a fresh cycle and resolves any matching open terminal record in one transaction, even during a pause. A [rejected source mapping](../bug-fixes/BUG-024-retry-scheduling.md) leaves the failed attempt and open history intact. Refresh status and correct the source before retrying.
 
@@ -342,8 +342,9 @@ The owner may retry a failed video. A 200 response returns the reserved video wi
 - **Response**: `200 OK` — [`VideoResponseDto`](services/src/modules/videos/dto/video-response.dto.ts#L46-L173).
 
 #### `DELETE /api/v1/videos/:id`
-- **Summary**: Delete video, release storage quota, purge storage files, and update playlist count.
-- **Response**: `200 OK` — [`ActionSuccessResponseDto`](services/src/common/dto/error-response.dto.ts#L76-L92)
+- **200** removes the video and releases its active reservation. A confirmed playlist member decrements the count once, even after failure. Unproven historical membership requires review. [Cleanup evidence](../decisions/ADR-025-quota-deletion.md) is recorded. Physical objects may remain.
+- **404** covers missing, previously deleted or foreign videos. **409** means membership, total or storage ownership conflicts. Stop and request [operator review](../v2/transcode-dlq-runbook.md#review-playlist-and-deletion-evidence). **503** indicates transaction unavailability. Check current state and back off before retrying.
+- **Response**: `200 OK` — [`ActionSuccessResponseDto`](../../services/src/common/dto/error-response.dto.ts#L81)
 
 ---
 

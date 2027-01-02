@@ -268,7 +268,7 @@ Once the backend is running (via Docker or Node), open the interactive Swagger U
 Run tests, typechecks, and builds across all workspaces:
 
 ```bash
-# 1. Backend test suite (389 tests in 26 suites)
+# 1. Backend test suite (392 tests in 26 suites)
 cd services
 npm test
 
@@ -319,10 +319,11 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 | **[ADR-017](docs/decisions/ADR-017-transcode-failure-policy.md)** | Transcode failure classification | Preserve structured causes and limit diagnostics. Retry timing remains a preview. |
 | **[ADR-018](docs/decisions/ADR-018-retry-storage.md)** | Retry storage | Apply migration 0008 before deploying this revision. |
 | **[ADR-020](docs/decisions/ADR-020-dlq-operations.md)** | [Dead-letter review](docs/v2/transcode-dlq-runbook.md) | Leave `TRANSCODE_DLQ_PURGE_ENABLED` unset pending rollout approval. Only owners can request individual retries. |
-| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 84 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
+| **[ADR-021](docs/decisions/ADR-021-lifecycle-ci.md)** | [Lifecycle verification](docs/bug-fixes/BUG-026-lifecycle-ci.md) | CI checks all 92 integration cases on disposable PostgreSQL and Redis. See [rollout checks](docs/v2/transcode-dlq-runbook.md#rollout-checks). |
 | **[ADR-022](docs/decisions/ADR-022-durable-evidence.md)** | [Upload and artifact evidence](docs/bug-fixes/BUG-027-claim-clock.md) | Migration 0009 supplies five tables for staged recovery work. |
 | **[ADR-023](docs/decisions/ADR-023-recoverable-uploads.md)** | [Recoverable uploads](docs/bug-fixes/BUG-028-recoverable-uploads.md) | Migration 0010 records completion receipts. Exact retries reconcile the pinned object before publication. |
 | **[ADR-024](docs/decisions/ADR-024-artifact-publication.md)** | [Verified HLS publication](docs/bug-fixes/BUG-029-artifact-publication.md) | Each execution stages a separate inventory. The gateway serves only the published generation and verifies its bytes. |
+| **[ADR-025](docs/decisions/ADR-025-quota-deletion.md)** | [Quota and deletion](docs/bug-fixes/BUG-030-quota-deletion.md) | Retry rechecks capacity. Video deletion releases active quota, adjusts confirmed membership and records evidence for later storage cleanup. |
 | **[ADR-019](docs/decisions/ADR-019-retry-scheduling.md)** | Guarded retries | Leave `TRANSCODE_RETRY_ENABLED` unset pending rollout approval. [Owner retry](docs/api-docs/README.md) requires a usable source mapping. |
 
 ---
@@ -356,7 +357,7 @@ Vedora's design decisions are documented as formalized **Architecture Decision R
 
 To maintain complete technical transparency:
 1. **Storage Ingestion & Multi-Provider Architecture**:
-   New sessions use Cloudflare R2 when configured or local storage under `services/storage_local/`. Existing sessions stay pinned to their backend and bucket. Apply migrations through 0011 and expose `ETag` in bucket CORS before enabling uploads. See [rollout and recovery](docs/decisions/ADR-023-recoverable-uploads.md#deployment-and-incident-response).
+   New sessions use Cloudflare R2 when configured or local storage under `services/storage_local/`. Existing sessions stay pinned to their backend and bucket. Apply migrations through [0012](docs/decisions/ADR-025-quota-deletion.md#deployment-and-rollback) and expose `ETag` in bucket CORS before enabling uploads. See [rollout and recovery](docs/decisions/ADR-023-recoverable-uploads.md#deployment-and-incident-response).
 
    For generation playback configure the backend `NEXT_PUBLIC_API_URL` including `/api/v1`. Local workers and readers need a shared persistent filesystem. R2 writers require a separate `R2_ARTIFACT_BUCKET`. Verify private access before setting `R2_ARTIFACT_BUCKET_PRIVATE=true`. Follow [the rollout checklist](docs/decisions/ADR-024-artifact-publication.md#deployment-and-rollback).
 2. **Real FFmpeg Transcoding Worker**:

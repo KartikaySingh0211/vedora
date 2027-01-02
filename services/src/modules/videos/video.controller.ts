@@ -152,7 +152,7 @@ export class VideoController {
   })
   @ApiConflictResponse({
     description:
-      'Session identity or completion evidence conflicts with the recorded upload.',
+      'Session identity, completion evidence or playlist ownership conflicts with the recorded upload.',
     type: ErrorResponseDto,
   })
   @ApiServiceUnavailableResponse({
@@ -241,7 +241,7 @@ export class VideoController {
   @ApiOperation({
     summary: 'Retry failed video transcoding',
     description:
-      'Reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.',
+      'Rechecks storage capacity, reserves a new execution identity and restarts the three-attempt recovery budget for a failed video.',
   })
   @ApiParam({
     name: 'id',
@@ -254,7 +254,7 @@ export class VideoController {
   })
   @ApiBadRequestResponse({
     description:
-      'Video is not failed, the observed attempt changed or no new identity is available',
+      'Video is not failed, the attempt changed, the source or a new identity is unavailable, or storage quota is exceeded for retry',
     type: ErrorResponseDto,
   })
   @ApiNotFoundResponse({
@@ -276,7 +276,7 @@ export class VideoController {
   @ApiOperation({
     summary: 'Delete video and release storage quota',
     description:
-      'Deletes video record, purges raw and transcoded assets from cloud storage, releases reserved storage quota, and updates parent playlist video counter.',
+      'Deletes the video record, releases active storage quota and decrements a confirmed playlist membership. Records cleanup evidence for later processing. Physical objects may remain in storage.',
   })
   @ApiParam({
     name: 'id',
@@ -293,6 +293,15 @@ export class VideoController {
   })
   @ApiNotFoundResponse({
     description: 'Video not found or not owned by caller',
+    type: ErrorResponseDto,
+  })
+  @ApiConflictResponse({
+    description:
+      'Playlist membership, stored total or storage ownership requires review',
+    type: ErrorResponseDto,
+  })
+  @ApiServiceUnavailableResponse({
+    description: 'Deletion transaction unavailable. Retry later.',
     type: ErrorResponseDto,
   })
   async deleteVideo(

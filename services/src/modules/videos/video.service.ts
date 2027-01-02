@@ -11,14 +11,19 @@ import {
   Optional,
 } from '@nestjs/common';
 import { createHash, randomUUID } from 'node:crypto';
-import { eq, and, desc, sql, inArray } from 'drizzle-orm';
+import { eq, and, desc, sql, inArray, gt } from 'drizzle-orm';
 import { DRIZZLE_DB } from '../../database/database.module';
 import type { DrizzleDb } from '../../database/database.module';
-import { videos, playlist, VideoStatus } from '../../database/schema';
+import {
+  videos,
+  playlist,
+  playlist_memberships,
+  VideoStatus,
+} from '../../database/schema';
 import type { Video } from '../../database/schema';
 import { CreateVideoInitDto } from './dto/create-video-init.dto';
 import { CompleteVideoUploadDto } from './dto/complete-video-upload.dto';
-import { CACHE_KEYS } from '../../common/cache-keys';
+import { captureDeletion } from '../transcoder/artifact.store';
 import {
   StorageService,
   StorageInitiateResult,
@@ -38,6 +43,7 @@ import {
   claimUpload,
   closeUpload,
   findSession,
+  lockOwnerQuota,
   recordMembership,
   releaseCompletion,
   renewCompletion,
@@ -180,6 +186,33 @@ export class VideoService {
     return currentUsage;
   }
 
+  private async assertCapacity(
+    tx: Tx,
+    userId: string,
+    incomingReservation: bigint,
+    retry: boolean,
+  ): Promise<void> {
+    const userStorageCapBytes = getUserStorageCapBytes();
+    // Check active storage under the existing per-owner quota lock.
+    const currentUsage = await this.calculateUserActiveStorageUsage(tx, userId);
+
+    if (currentUsage + incomingReservation > userStorageCapBytes) {
+      if (retry)
+        throw new BadRequestException('Storage quota exceeded for retry');
+      const currentGb = (Number(currentUsage) / Number(GIB_BYTES)).toFixed(2);
+      const incomingGb = (
+        Number(incomingReservation) / Number(GIB_BYTES)
+      ).toFixed(2);
+      const capGb = (Number(userStorageCapBytes) / Number(GIB_BYTES)).toFixed(
+        0,
+      );
+
+      throw new BadRequestException(
+        `Storage quota exceeded. Current active storage (${currentGb} GiB) plus incoming reservation (${incomingGb} GiB) exceeds storage capacity limit of ${capGb} GiB.`,
+      );
+    }
+  }
+
   // Drizzle errors can contain bound parameters including provider IDs.
   // Never let a raw query error reach the HTTP exception logger.
   private async uploadTransaction<T>(run: (tx: Tx) => Promise<T>): Promise<T> {
@@ -201,6 +234,7 @@ export class VideoService {
     userId: string,
     videoId: string,
   ): Promise<Video> {
+    await lockOwnerQuota(tx, userId);
     const [video] = await tx
       .select()
       .from(videos)
@@ -233,7 +267,6 @@ export class VideoService {
       resolutions,
     );
     const incomingReservation = rawSizeBytes + estimatedTranscodedSize;
-    const userStorageCapBytes = getUserStorageCapBytes();
     // Explicit field order and defaults make the fingerprint independent of
     // JSON object order and distinguish inputs that affect stored metadata.
     const metadata = {
@@ -249,9 +282,7 @@ export class VideoService {
     };
     const fingerprint = digest(JSON.stringify({ ...metadata, size: dto.size }));
     const intent = await this.uploadTransaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext(${CACHE_KEYS.storageQuotaLock(userId)}))`,
-      );
+      await lockOwnerQuota(tx, userId);
       // Look up before charging quota. Closed and deleted sessions retain the
       // key and cannot silently create a new reservation.
       if (keyDigest) {
@@ -296,25 +327,7 @@ export class VideoService {
         }
       }
 
-      // Check active storage under the existing per-owner quota lock.
-      const currentUsage = await this.calculateUserActiveStorageUsage(
-        tx,
-        userId,
-      );
-
-      if (currentUsage + incomingReservation > userStorageCapBytes) {
-        const currentGb = (Number(currentUsage) / Number(GIB_BYTES)).toFixed(2);
-        const incomingGb = (
-          Number(incomingReservation) / Number(GIB_BYTES)
-        ).toFixed(2);
-        const capGb = (Number(userStorageCapBytes) / Number(GIB_BYTES)).toFixed(
-          0,
-        );
-
-        throw new BadRequestException(
-          `Storage quota exceeded. Current active storage (${currentGb} GiB) plus incoming reservation (${incomingGb} GiB) exceeds storage capacity limit of ${capGb} GiB.`,
-        );
-      }
+      await this.assertCapacity(tx, userId, incomingReservation, false);
 
       // Verify playlist ownership before reserving storage.
       if (dto.playlistId) {
@@ -695,12 +708,20 @@ export class VideoService {
           updated.playlist_id &&
           (await recordMembership(tx, updated.id, updated.playlist_id))
         ) {
-          await tx
+          const [incremented] = await tx
             .update(playlist)
             .set({
               total_videos: sql`${playlist.total_videos} + 1`,
             })
-            .where(eq(playlist.id, updated.playlist_id));
+            .where(
+              and(
+                eq(playlist.id, updated.playlist_id),
+                eq(playlist.user_id, userId),
+              ),
+            )
+            .returning({ id: playlist.id });
+          if (!incremented)
+            throw new ConflictException('Playlist ownership changed');
         }
         // Last mutation: waiting for playlist or session locks can consume a lease.
         if (!(await closeUpload(tx, updated.id, version))) {
@@ -755,28 +776,31 @@ export class VideoService {
     videoId: string,
     userId: string,
   ): Promise<VideoResponse> {
-    const [videoRecord] = await this.db
-      .select()
-      .from(videos)
-      .where(and(eq(videos.id, videoId), eq(videos.user_id, userId)))
-      .limit(1);
-
-    if (!videoRecord) {
-      throw new NotFoundException(`Video with ID ${videoId} not found`);
-    }
-
-    if (videoRecord.status !== 'failed') {
-      throw new BadRequestException(
-        `Only failed videos can be retried. Current status is '${videoRecord.status}'.`,
-      );
-    }
-
-    const attempt = nextAttempt(videoRecord.attempt);
-    if (attempt === null) {
-      throw new BadRequestException('No further execution identity available');
-    }
-
+    if (!userId) throw new UnauthorizedException('Authentication required');
     const resetVideo = await this.db.transaction(async (tx) => {
+      const videoRecord = await this.lockVideo(tx, userId, videoId);
+      if (videoRecord.status !== 'failed') {
+        throw new BadRequestException(
+          `Only failed videos can be retried. Current status is '${videoRecord.status}'.`,
+        );
+      }
+
+      const attempt = nextAttempt(videoRecord.attempt);
+      if (attempt === null) {
+        throw new BadRequestException(
+          'No further execution identity available',
+        );
+      }
+
+      if (!videoRecord.storage_key?.trim()) {
+        throw new BadRequestException('Video source is unavailable for retry');
+      }
+      await this.assertCapacity(
+        tx,
+        userId,
+        videoRecord.size + videoRecord.estimated_transcoded_size,
+        true,
+      );
       const [reserved] = await tx
         .update(videos)
         .set({
@@ -804,9 +828,6 @@ export class VideoService {
         throw new BadRequestException(
           'Failed attempt already retried or changed',
         );
-      }
-      if (!reserved.storage_key?.trim()) {
-        throw new BadRequestException('Video source is unavailable for retry');
       }
       // Resolve any existing evidence even while new scheduling is paused.
       await resolveDeadLetter(tx, videoId, videoRecord.attempt);
@@ -887,33 +908,47 @@ export class VideoService {
       throw new UnauthorizedException('Authentication required');
     }
 
-    return await this.db.transaction(async (tx) => {
-      const [record] = await tx
+    return this.uploadTransaction(async (tx) => {
+      const record = await this.lockVideo(tx, userId, videoId);
+      const [membership] = await tx
         .select()
-        .from(videos)
-        .where(and(eq(videos.id, videoId), eq(videos.user_id, userId)));
+        .from(playlist_memberships)
+        .where(eq(playlist_memberships.video_id, record.id))
+        .for('update');
+      if (membership && membership.playlist_id !== record.playlist_id) {
+        throw new ConflictException('Playlist membership requires review');
+      }
 
-      if (!record) {
+      const captured = await captureDeletion(
+        tx,
+        record.id,
+        userId,
+        !!record.playlist_id && !membership && record.status !== 'uploading',
+      );
+      if (!captured)
+        throw new ConflictException('Storage ownership requires review');
+      const [deleted] = await tx
+        .delete(videos)
+        .where(and(eq(videos.id, record.id), eq(videos.user_id, userId)))
+        .returning({ id: videos.id });
+      if (!deleted)
         throw new NotFoundException('Video not found or access denied');
-      }
 
-      // If video was part of a playlist and was uploaded, decrement count exactly once
-      if (
-        record.playlist_id &&
-        record.status !== 'uploading' &&
-        record.status !== 'failed'
-      ) {
-        await tx
+      if (membership) {
+        const [decremented] = await tx
           .update(playlist)
-          .set({
-            total_videos: sql`GREATEST(0, ${playlist.total_videos} - 1)`,
-          })
-          .where(eq(playlist.id, record.playlist_id));
+          .set({ total_videos: sql`${playlist.total_videos} - 1` })
+          .where(
+            and(
+              eq(playlist.id, membership.playlist_id),
+              eq(playlist.user_id, userId),
+              gt(playlist.total_videos, 0),
+            ),
+          )
+          .returning({ id: playlist.id });
+        if (!decremented)
+          throw new ConflictException('Playlist total requires review');
       }
-
-      // Delete video record (frees quota in subsequent accounting checks)
-      await tx.delete(videos).where(eq(videos.id, videoId));
-
       return { success: true, id: videoId };
     });
   }

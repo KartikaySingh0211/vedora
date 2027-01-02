@@ -62,6 +62,71 @@ export async function stageGeneration(
   return generation.id;
 }
 
+// Caller holds the owner and video locks through DELETE RETURNING. Copy every
+// generation in a set operation so even a large inventory uses bounded query
+// parameters. Keep the session itself for multipart reconciliation.
+export async function captureDeletion(
+  tx: Tx,
+  videoId: string,
+  userId: string,
+  unverifiedMembership: boolean,
+): Promise<boolean> {
+  const result = await tx.execute(sql`
+    WITH target AS (
+      SELECT v.id, v.user_id, v.playlist_id, v.storage_key, v.bucket_id,
+             v.master_m3u8_key, s.backend AS raw_backend
+      FROM videos v
+      LEFT JOIN upload_sessions s
+        ON s.video_id = v.id AND s.user_id = v.user_id
+       AND s.object_key = v.storage_key AND s.bucket = v.bucket_id
+       AND s.expected_size = v.size
+       AND s.bucket ~ '^[a-zA-Z0-9_.-]+$'
+       AND s.object_key ~ '^[a-zA-Z0-9_./-]+$'
+      WHERE v.id = ${videoId} AND v.user_id = ${userId}
+    ), artifacts AS (
+      SELECT g.video_id, g.backend, g.bucket,
+             'videos/' || g.video_id || '/' || g.id || '/' || o.relative_path AS object_key
+      FROM target v
+      JOIN artifact_generations g ON g.video_id = v.id
+      JOIN artifact_objects o ON o.generation_id = g.id
+    ), inventory AS (
+      INSERT INTO cleanup_intents (video_id, backend, bucket, object_key)
+      SELECT video_id, backend, bucket, object_key FROM artifacts
+      UNION ALL
+      SELECT id, raw_backend, bucket_id, storage_key FROM target WHERE raw_backend IS NOT NULL
+      ON CONFLICT (backend, bucket, object_key) WHERE completed_at IS NULL
+      -- Skip same-video repeats entirely. Return a conflicting owner even
+      -- when its insert committed after our snapshot. The caller rolls the
+      -- transaction back on conflict, preserving the original claim.
+      DO UPDATE SET video_id = cleanup_intents.video_id
+      WHERE cleanup_intents.video_id <> EXCLUDED.video_id
+      RETURNING video_id
+    ), evidence AS (
+      SELECT v.*,
+        v.raw_backend IS NULL AND (v.storage_key IS NOT NULL OR v.bucket_id IS NOT NULL)
+          AS unknown_raw,
+        v.master_m3u8_key IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM artifacts a WHERE a.object_key = v.master_m3u8_key
+        ) AS unknown_master
+      FROM target v
+    ), review AS (
+      INSERT INTO video_deletion_reviews (
+        video_id, user_id, playlist_id, bucket_id, storage_key, master_m3u8_key,
+        membership_unverified, storage_unverified
+      )
+      SELECT id, user_id, playlist_id,
+        CASE WHEN unknown_raw AND bucket_id ~ '^[a-zA-Z0-9_.-]+$' THEN bucket_id END,
+        CASE WHEN unknown_raw AND storage_key ~ '^[a-zA-Z0-9_./-]+$' THEN storage_key END,
+        CASE WHEN unknown_master AND master_m3u8_key ~ '^[a-zA-Z0-9_./-]+$' THEN master_m3u8_key END,
+        ${unverifiedMembership}, unknown_raw OR unknown_master
+      FROM evidence
+      WHERE ${unverifiedMembership} OR unknown_raw OR unknown_master
+    )
+    SELECT 1 FROM inventory WHERE video_id <> ${videoId} LIMIT 1
+  `);
+  return result.rows.length === 0;
+}
+
 // Record known object identity before deletion. This is neither authorization
 // to delete nor proof that any object is absent.
 export async function enqueueCleanup(tx: Tx, input: Intent): Promise<boolean> {
