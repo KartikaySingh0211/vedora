@@ -1,6 +1,14 @@
 import { Injectable, Inject, Logger } from '@nestjs/common';
 import { DRIZZLE_DB, type DrizzleDb } from '../../database/database.module';
 import { rawOrigin, isRawKey, type RawOrigin } from './raw-origin';
+import {
+  artifactFile,
+  artifactKey,
+  artifactMime,
+  writeImmutable,
+  type ArtifactOrigin,
+} from './artifact-origin';
+export type { ArtifactOrigin } from './artifact-origin';
 import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -174,6 +182,86 @@ export class StorageService {
 
   getDefaultBucketId(): string {
     return this.r2BucketName || 'vedora-local';
+  }
+
+  artifactOrigin(): ArtifactOrigin {
+    if (!this.isR2Enabled())
+      return { backend: 'local', bucket: 'vedora-local' };
+    const bucket = this.configService.get<string>('r2.artifactBucket');
+    // No legacy public/CDN bucket as a default. Operators must separately
+    // verify that the dedicated bucket has no route bypassing the gateway.
+    if (
+      !bucket ||
+      !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket) ||
+      bucket === this.r2BucketName ||
+      this.configService.get<boolean>('r2.artifactBucketPrivate') !== true
+    )
+      throw new StorageTransferError('configuration');
+    return { backend: 'r2', bucket };
+  }
+
+  private checkArtifact(origin: ArtifactOrigin, key: string) {
+    if (!artifactKey(key)) throw new StorageTransferError('configuration');
+    if (origin.backend === 'local' && origin.bucket === 'vedora-local') return;
+    if (
+      origin.backend !== 'r2' ||
+      !this.isR2Enabled() ||
+      origin.bucket !== this.artifactOrigin().bucket
+    )
+      throw new StorageTransferError('configuration');
+  }
+
+  // Private origin operations for the worker and the publication gateway.
+  // Never consult the flat cache or substitute a different backend.
+  async readArtifact(origin: ArtifactOrigin, key: string): Promise<Buffer> {
+    this.checkArtifact(origin, key);
+    try {
+      if (origin.backend === 'local')
+        return await fs.promises.readFile(artifactFile(key));
+      const result = await this.s3Client!.send(
+        new GetObjectCommand({ Bucket: origin.bucket, Key: key }),
+      );
+      if (!result.Body) throw new StorageTransferError('provider_unavailable');
+      return Buffer.from(await result.Body.transformToByteArray());
+    } catch (error) {
+      if (error instanceof StorageTransferError) throw error;
+      if (
+        origin.backend === 'local' &&
+        (error as NodeJS.ErrnoException)?.code === 'ENOENT'
+      )
+        throw new StorageTransferError('source_missing');
+      throw StorageTransferError.fromProvider(error, 'download');
+    }
+  }
+
+  async putArtifact(
+    origin: ArtifactOrigin,
+    key: string,
+    bytes: Buffer,
+  ): Promise<void> {
+    this.checkArtifact(origin, key);
+    if (!bytes.length) throw new StorageTransferError('unknown');
+    try {
+      if (origin.backend === 'local') await writeImmutable(key, bytes);
+      else
+        await this.s3Client!.send(
+          new PutObjectCommand({
+            Bucket: origin.bucket,
+            Key: key,
+            Body: bytes,
+            IfNoneMatch: '*',
+            ContentType: artifactMime(key),
+          }),
+        );
+    } catch (error) {
+      // A lost acknowledgement or retried create-only PUT may already have
+      // stored the correct bytes. Only an exact read-back is success.
+      const stored = await this.readArtifact(origin, key).catch(() => null);
+      if (stored?.equals(bytes)) return;
+      throw StorageTransferError.fromProvider(error, 'upload');
+    }
+    const stored = await this.readArtifact(origin, key);
+    if (!stored.equals(bytes)) throw new StorageTransferError('unknown');
   }
 
   private provider(target: UploadTarget) {
@@ -501,6 +589,7 @@ export class StorageService {
    * Resolve public or signed CDN URL for HLS manifest playback
    */
   getPublicUrl(key: string): string {
+    if (artifactKey(key)) return this.apiBase() + '/storage/hls/' + key;
     // Resolve the durable session at request time, including for legacy keys
     // whose bucket name happens to be "local" or "r2".
     if (isRawKey(key))

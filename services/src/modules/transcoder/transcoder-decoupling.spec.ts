@@ -1,3 +1,4 @@
+import { generationId, renderFixture, withPublication } from '../../../test/fixtures/artifact.fixture';
 import { Test, TestingModule } from '@nestjs/testing';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { BadRequestException } from '@nestjs/common';
@@ -11,8 +12,6 @@ import { RedisService } from '../../infra/redis/redis.service';
 import { DRIZZLE_DB } from '../../database/database.module';
 import * as schema from '../../database/schema';
 import * as fs from 'fs';
-import * as path from 'path';
-import * as os from 'os';
 import * as crypto from 'crypto';
 
 describe('Transcoder Decoupling Architecture (Phase 4)', () => {
@@ -118,12 +117,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           segmentDurationSec: 4,
         },
       ]),
-      transcodeToHls: jest.fn().mockResolvedValue({
-        generatedFiles: [],
-        totalTranscodedBytes: 500000n,
-        probedDuration: 10,
-        masterPlaylistContent: '#EXTM3U\n#EXT-X-VERSION:3\n',
-      }),
+      transcodeToHls: jest.fn().mockImplementation(renderFixture),
     };
 
     mockStorage = {
@@ -133,6 +127,8 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           fs.writeFileSync(filePath, 'dummy video binary content');
           return true;
         }),
+      artifactOrigin:jest.fn(()=>({backend:'local',bucket:'vedora-local'})),
+      putArtifact:jest.fn().mockResolvedValue(undefined),
       uploadDirectBuffer: jest.fn().mockResolvedValue({ success: true, key: 'test-key' }),
       getDefaultBucketId: jest.fn().mockReturnValue('bucket-1'),
       getPublicUrl: jest.fn((key: string) => `https://cdn.vedora.com/${key}`),
@@ -145,6 +141,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       }),
     };
 
+    withPublication(mockDb);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TranscoderService,
@@ -771,7 +768,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           slug: 'fence-ready-test',
           duration: 10,
         }),
-      ).rejects.toThrow('Database fencing prevented commit');
+      ).rejects.toMatchObject({ reason: 'ownership_lost', message: 'Execution ownership lost' });
 
       // The rejected ready CAS must not be followed by a stale failure write.
       expect(mockDb.update).toHaveBeenCalledTimes(2);
@@ -1080,6 +1077,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-active-worker',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 2,
           attempt: 2,
           master_m3u8_key: null,
         },
@@ -1114,6 +1112,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-fail',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 2,
           attempt: 2,
           master_m3u8_key: null,
         },
@@ -1135,7 +1134,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
 
       expect(res.success).toBe(false);
       expect(res.message).toBe('Transcoding failure registered');
-      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'external failure', 2);
+      expect(markSpy).toHaveBeenCalledWith('vid-webhook-fail', 'external failure', 2, undefined);
     });
 
     it('should reject webhook when attempt is missing from payload', async () => {
@@ -1144,6 +1143,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-missing-attempt',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 1,
           attempt: 1,
           master_m3u8_key: null,
         },
@@ -1170,6 +1170,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-invalid-attempt',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 1,
           attempt: 1,
           master_m3u8_key: null,
         },
@@ -1197,6 +1198,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-success-active-worker',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 1,
           attempt: 1,
           master_m3u8_key: null,
           heartbeat_lease: new Date(Date.now() + 60_000), // active lease
@@ -1230,6 +1232,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-success-expired-lease',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 1,
           attempt: 1,
           master_m3u8_key: null,
           heartbeat_lease: new Date(Date.now() - 10_000), // expired lease
@@ -1269,6 +1272,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: 'vid-webhook-stale-attempt',
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 2,
           attempt: 2, // Database is on attempt 2
           master_m3u8_key: null,
           heartbeat_lease: null,
@@ -1309,6 +1313,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           id: vidId,
           user_id: 'user_1',
           status: 'processing',
+          legacy_callback_attempt: 1,
           attempt: 1,
           master_m3u8_key: null,
           heartbeat_lease: new Date(Date.now() + 60_000), // active worker lease
@@ -1354,7 +1359,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'ready',
-          master_m3u8_key: `videos/${vidId}/master.m3u8`,
+          master_m3u8_key: `videos/${vidId}/${generationId}/master.m3u8`,
         }),
       );
     });
@@ -1583,6 +1588,7 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       ).rejects.toThrow('Distributed lock lost for video vid-pre-upload-lock prior to R2 storage upload.');
 
       expect(mockStorage.uploadDirectBuffer).not.toHaveBeenCalled();
+      expect(mockStorage.putArtifact).not.toHaveBeenCalled();
     });
 
     it('should abort execution and prevent R2 uploads if Redis is unavailable or throws during lock verification', async () => {
@@ -1602,25 +1608,10 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
       ).rejects.toThrow('Distributed lock lost for video vid-redis-down-lock prior to R2 storage upload.');
 
       expect(mockStorage.uploadDirectBuffer).not.toHaveBeenCalled();
+      expect(mockStorage.putArtifact).not.toHaveBeenCalled();
     });
 
     it('should abort execution if lock ownership is lost during R2 file uploads', async () => {
-      const dummyFilePath = path.join(os.tmpdir(), 'dummy-segment.ts');
-      fs.writeFileSync(dummyFilePath, 'dummy MPEG-TS data');
-
-      mockFfmpeg.transcodeToHls.mockResolvedValueOnce({
-        generatedFiles: [
-          {
-            absolutePath: dummyFilePath,
-            relativePath: '720p/segment_000.ts',
-            contentType: 'video/mp2t',
-          },
-        ],
-        totalTranscodedBytes: 1000n,
-        probedDuration: 8,
-        masterPlaylistContent: '#EXTM3U\n',
-      });
-
       // Override get during upload loop to return stolen token
       let getCalls = 0;
       mockRedis.get.mockImplementation((k: string) => {
@@ -1643,11 +1634,9 @@ describe('Transcoder Decoupling Architecture (Phase 4)', () => {
           title: 'During-Upload Lock',
           slug: 'during-upload-lock',
         }),
-      ).rejects.toThrow('Distributed lock lost');
+      ).rejects.toMatchObject({ reason: 'ownership_lost', message: 'Distributed lock lost during storage upload for video vid-during-upload-lock' });
 
-      if (fs.existsSync(dummyFilePath)) {
-        fs.unlinkSync(dummyFilePath);
-      }
+      expect(mockStorage.putArtifact).not.toHaveBeenCalled();
     });
   });
 });

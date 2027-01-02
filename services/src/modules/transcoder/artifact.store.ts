@@ -1,3 +1,11 @@
+import type { ArtifactOrigin } from '../../infra/storage/storage.service';
+import {
+  inventoryDigest,
+  receiptDigest,
+  type Receipt,
+} from './artifact-inventory';
+import { callbackGuard, terminalFields, workerGuard } from './job-lifecycle';
+import { TranscodeFailure } from './retry-policy';
 import { and, eq, gt, isNull, lte, or, sql } from 'drizzle-orm';
 import type { DrizzleDb } from '../../database/database.module';
 import {
@@ -58,6 +66,13 @@ export async function stageGeneration(
 // to delete nor proof that any object is absent.
 export async function enqueueCleanup(tx: Tx, input: Intent): Promise<boolean> {
   const { video_id, backend, bucket, object_key, due_at } = input;
+  // Serialize intent creation with promotion. A deleted video leaves no
+  // parent lock, but it also cannot be promoted.
+  await tx
+    .select({ id: videos.id })
+    .from(videos)
+    .where(eq(videos.id, video_id))
+    .for('update');
   const [created] = await tx
     .insert(intents)
     .values({ video_id, backend, bucket, object_key, due_at })
@@ -124,4 +139,160 @@ export async function completeCleanup(
     )
     .returning({ id: intents.id });
   return Boolean(completed);
+}
+
+// Trusted dispatchers stage before external work. An HTTP receipt can never
+// select its own origin, create a generation or replace an existing binding.
+export async function stagePublication(
+  tx: Tx,
+  input: Generation,
+  assets: readonly Asset[],
+  result: { totalDuration: number; renditions: string[] },
+  ownerToken?: string,
+): Promise<Receipt> {
+  const { video_id: videoId, attempt } = input;
+  const generationId = await stageGeneration(tx, input, assets);
+  const receipt: Receipt = {
+    receiptVersion: 1,
+    videoId,
+    attempt,
+    generationId,
+    masterKey: `videos/${videoId}/${generationId}/master.m3u8`,
+    status: 'completed',
+    totalDuration: result.totalDuration,
+    renditions: result.renditions,
+    transcodedSize: Number(assets.reduce((sum, obj) => sum + obj.size, 0n)),
+    inventorySha256: inventoryDigest(assets),
+  };
+  if (!Number.isSafeInteger(receipt.transcodedSize))
+    throw new Error('Invalid HLS byte count');
+  await tx
+    .update(generations)
+    .set({ receipt_digest: receiptDigest(receipt) })
+    .where(eq(generations.id, generationId));
+  const [bound] = await tx
+    .update(videos)
+    .set({
+      expected_generation_id: generationId,
+      legacy_callback_attempt: null,
+    })
+    .where(
+      and(
+        ownerToken === undefined
+          ? callbackGuard(videoId, attempt)
+          : workerGuard(videoId, attempt, ownerToken),
+        isNull(videos.expected_generation_id),
+        noDeletion(videoId),
+      ),
+    )
+    .returning({ id: videos.id });
+  if (!bound) throw new TranscodeFailure('ownership_lost');
+  return receipt;
+}
+
+function noDeletion(videoId: string) {
+  return sql`NOT EXISTS (SELECT 1 FROM ${intents} WHERE ${intents.video_id} = ${videoId} AND ${intents.completed_at} IS NULL)`;
+}
+
+export function callbackIdentity(
+  videoId: string,
+  attempt: number,
+  receipt?: Receipt,
+) {
+  if (!receipt)
+    return and(
+      eq(videos.legacy_callback_attempt, attempt),
+      isNull(videos.expected_generation_id),
+      noDeletion(videoId),
+    );
+  return and(
+    eq(videos.expected_generation_id, receipt.generationId),
+    sql`EXISTS (SELECT 1 FROM ${generations} WHERE ${matchingGeneration(receipt, 'staged')})`,
+    noDeletion(videoId),
+  );
+}
+
+function matchingGeneration(receipt: Receipt, state: 'staged' | 'published') {
+  return and(
+    eq(generations.id, receipt.generationId),
+    eq(generations.video_id, receipt.videoId),
+    eq(generations.attempt, receipt.attempt),
+    eq(generations.state, state),
+    eq(generations.receipt_digest, receiptDigest(receipt)),
+  );
+}
+
+export async function loadPublication(
+  db: DrizzleDb,
+  receipt: Receipt,
+  state: 'staged' | 'published',
+) {
+  const [generation] = await db
+    .select({ backend: generations.backend, bucket: generations.bucket })
+    .from(generations)
+    .where(matchingGeneration(receipt, state))
+    .limit(1);
+  if (!generation) return;
+  const assets = await db
+    .select()
+    .from(objects)
+    .where(eq(objects.generation_id, receipt.generationId));
+  if (inventoryDigest(assets) !== receipt.inventorySha256) return;
+  return { origin: generation, assets };
+}
+
+// All origin I/O precedes the short promotion transaction. Lock in video,
+// generation, inventory order. A stale final lease rolls the entire write back.
+export async function publishGeneration(
+  tx: Tx,
+  receipt: Receipt,
+  origin: ArtifactOrigin,
+  ownerToken?: string,
+) {
+  const { videoId, attempt, generationId } = receipt;
+  const guard = and(
+    ownerToken === undefined
+      ? callbackGuard(videoId, attempt)
+      : workerGuard(videoId, attempt, ownerToken),
+    eq(videos.expected_generation_id, generationId),
+    noDeletion(videoId),
+  );
+  const [eligible] = await tx
+    .select({ id: videos.id })
+    .from(videos)
+    .where(guard)
+    .for('update');
+  if (!eligible) return false;
+  const [generation] = await tx
+    .update(generations)
+    .set({ state: 'published' })
+    .where(
+      and(
+        matchingGeneration(receipt, 'staged'),
+        eq(generations.backend, origin.backend),
+        eq(generations.bucket, origin.bucket),
+      ),
+    )
+    .returning({ id: generations.id });
+  if (!generation) return false;
+  const assets = await tx
+    .select()
+    .from(objects)
+    .where(eq(objects.generation_id, generationId))
+    .for('share');
+  if (inventoryDigest(assets) !== receipt.inventorySha256)
+    throw new TranscodeFailure('publication');
+  const [ready] = await tx
+    .update(videos)
+    .set({
+      ...terminalFields('ready'),
+      master_m3u8_key: receipt.masterKey,
+      transcoded_size: BigInt(receipt.transcodedSize),
+      duration: receipt.totalDuration,
+      resolutions: receipt.renditions,
+    })
+    .where(guard)
+    .returning({ id: videos.id });
+  if (!ready) throw new TranscodeFailure('ownership_lost');
+  return true;
 }

@@ -1,3 +1,4 @@
+import { generationId, withPublication } from '../../../test/fixtures/artifact.fixture';
 import { upload_sessions } from '../../database/schema';
 import { Test, TestingModule } from '@nestjs/testing';
 import { ConfigService } from '@nestjs/config';
@@ -128,7 +129,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
             storageKey: syntheticVideoKey,
             resolutions: ['720p', '360p'],
             duration: 10,
-            id: 'phase3-vid-001',
+            id: '00000000-0000-4000-8000-000000000001',
             attempt: 1,
           },
         ]),
@@ -147,7 +148,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       }),
       limit: jest.fn().mockResolvedValue([
         {
-          id: 'phase3-vid-001',
+          id: '00000000-0000-4000-8000-000000000001',
           user_id: 'user_live_01',
           status: 'uploaded',
           attempt: 1,
@@ -245,6 +246,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       }),
     };
 
+    withPublication(mockDb);
     const module: TestingModule = await Test.createTestingModule({
       providers: [
         TranscoderService,
@@ -267,13 +269,12 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
 
       const capturedUploads: Record<string, Buffer> = {};
       jest
-        .spyOn(storageService, 'uploadDirectBuffer')
-        .mockImplementation(async (key, buf) => {
+        .spyOn(storageService, 'putArtifact')
+        .mockImplementation(async (_origin, key, buf) => {
           capturedUploads[key] = buf;
-          return { success: true, key };
         });
 
-      const videoId = 'phase3-vid-001';
+      const videoId = '00000000-0000-4000-8000-000000000001';
       const jobData: TranscodeJobData = {
         videoId,
         userId: 'user_live_01',
@@ -304,13 +305,13 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       expect(mockDb.set).toHaveBeenCalledWith(
         expect.objectContaining({
           status: 'ready',
-          master_m3u8_key: `videos/${videoId}/master.m3u8`,
+          master_m3u8_key: `videos/${videoId}/${generationId}/master.m3u8`,
           transcoded_size: expect.any(BigInt),
         }),
       );
 
       // 4. Assert master multivariant manifest
-      const masterKey = `videos/${videoId}/master.m3u8`;
+      const masterKey = `videos/${videoId}/${generationId}/master.m3u8`;
       expect(capturedUploads[masterKey]).toBeDefined();
       const masterContent = capturedUploads[masterKey].toString('utf8');
       expect(masterContent).toContain('#EXTM3U');
@@ -322,7 +323,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       expect(masterContent).not.toContain('720p/index.m3u8');
 
       // 5. Assert variant media playlist
-      const variantKey = `videos/${videoId}/360p/index.m3u8`;
+      const variantKey = `videos/${videoId}/${generationId}/360p/index.m3u8`;
       expect(capturedUploads[variantKey]).toBeDefined();
       const variantContent = capturedUploads[variantKey].toString('utf8');
       expect(variantContent).toContain('#EXTM3U');
@@ -333,7 +334,7 @@ describe('TranscoderService Synthetic Live E2E Pipeline (Phase 3)', () => {
       expect(variantContent).toContain('#EXT-X-ENDLIST');
 
       // 6. Assert media segments and verify MPEG-TS sync byte and packet alignment
-      const segmentKey = `videos/${videoId}/360p/segment_000.ts`;
+      const segmentKey = `videos/${videoId}/${generationId}/360p/segment_000.ts`;
       expect(capturedUploads[segmentKey]).toBeDefined();
       const segmentBuffer = capturedUploads[segmentKey];
       expect(segmentBuffer.length).toBeGreaterThan(1000); // Realistic video chunk

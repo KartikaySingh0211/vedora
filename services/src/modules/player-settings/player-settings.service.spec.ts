@@ -162,7 +162,7 @@ describe('PlayerSettingsService', () => {
         title: 'Video without custom watermark',
         duration: 120,
         status: 'ready',
-        master_m3u8_key: 'videos/vid-1/master.m3u8',
+        master_m3u8_key: 'videos/00000000-0000-0000-0000-000000000001/master.m3u8',
       };
 
       const settingsWithoutWatermark = {
@@ -181,7 +181,7 @@ describe('PlayerSettingsService', () => {
       expect(config.watermarkText).toBe('Powered by Vedora');
       expect(config.watermarkUrl).toBeNull();
       expect(config.streamUrl).toBe(
-        'https://cdn.vedora.com/videos/vid-1/master.m3u8',
+        'https://cdn.vedora.com/videos/00000000-0000-0000-0000-000000000001/master.m3u8',
       );
     });
 
@@ -192,7 +192,7 @@ describe('PlayerSettingsService', () => {
         title: 'Video with custom watermark',
         duration: 240,
         status: 'ready',
-        master_m3u8_key: 'videos/vid-2/master.m3u8',
+        master_m3u8_key: 'videos/00000000-0000-0000-0000-000000000002/master.m3u8',
       };
 
       mockDb.limit
@@ -234,7 +234,7 @@ describe('PlayerSettingsService', () => {
         title: 'Resilient Video',
         duration: 90,
         status: 'ready',
-        master_m3u8_key: 'videos/vid-4/master.m3u8',
+        master_m3u8_key: 'videos/00000000-0000-0000-0000-000000000004/master.m3u8',
       };
 
       mockDb.limit
@@ -246,7 +246,7 @@ describe('PlayerSettingsService', () => {
       expect(config.primaryColor).toBe('#2563eb');
       expect(config.watermarkText).toBe('Powered by Vedora');
       expect(config.streamUrl).toBe(
-        'https://cdn.vedora.com/videos/vid-4/master.m3u8',
+        'https://cdn.vedora.com/videos/00000000-0000-0000-0000-000000000004/master.m3u8',
       );
     });
   });

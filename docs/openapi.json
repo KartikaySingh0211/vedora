@@ -83,7 +83,7 @@
             "name": "range",
             "in": "header",
             "description": "HTTP byte range for video seeking (e.g. bytes=0-1048575)",
-            "required": true,
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -128,12 +128,71 @@
     },
     "/api/v1/storage/hls/{path}": {
       "get": {
-        "description": "Delivers HLS playlists and .ts segments with proper video/mp2t and application/vnd.apple.mpegurl MIME types for adaptive bitrate streaming.",
+        "description": "Generation assets require the published video pointer, matching inventory and verified origin bytes. Missing playlists never fall back to raw video.",
         "operationId": "StorageController_handleHlsStream_v1",
-        "parameters": [],
+        "parameters": [
+          {
+            "name": "Range",
+            "in": "header",
+            "description": "Optional single byte range for the requested asset",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "required": true,
+            "in": "path",
+            "description": "Full slash-separated playlist or segment key beneath the HLS route",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": ""
+            "description": "Complete HLS playlist or segment",
+            "content": {
+              "application/vnd.apple.mpegurl": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/mp2t": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "206": {
+            "description": "Requested byte range",
+            "content": {
+              "application/vnd.apple.mpegurl": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              },
+              "video/mp2t": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Missing or unpublished HLS asset"
+          },
+          "416": {
+            "description": "Requested byte range is unsatisfiable"
+          },
+          "503": {
+            "description": "Origin or verification unavailable"
           }
         },
         "summary": "Deliver HLS master manifests, variant playlists, and video transport stream segments",
@@ -1225,7 +1284,7 @@
     },
     "/api/v1/transcoder/webhook": {
       "post": {
-        "description": "Receives job completion or failure callbacks from external transcoding workers. Verifies authenticity using HMAC-SHA256 signature in x-transcoder-signature header.",
+        "description": "Sign the complete raw JSON with HMAC-SHA256. New callbacks require receiptVersion 1, generationId, inventorySha256 and the exact staged result fields. Only attempts marked at cutover can use the legacy payload.",
         "operationId": "TranscoderController_handleWebhook_v1",
         "parameters": [
           {
@@ -1251,7 +1310,7 @@
         },
         "responses": {
           "200": {
-            "description": "Webhook successfully verified and video status updated to ready or failed",
+            "description": "success is true for a verified publication or its exact replay. A registered failure, conflicting evidence or stale ownership returns success false.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1272,6 +1331,16 @@
           },
           "401": {
             "description": "HMAC signature missing or mismatch",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponseDto"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Origin verification unavailable. Retry the same signed receipt.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2462,6 +2531,22 @@
       "TranscoderWebhookDto": {
         "type": "object",
         "properties": {
+          "receiptVersion": {
+            "type": "number",
+            "description": "Version 1 is mandatory for work staged after cutover. Sign all receipt fields in the raw JSON body.",
+            "enum": [
+              1
+            ]
+          },
+          "generationId": {
+            "type": "string",
+            "description": "Generation preassigned by the trusted dispatcher",
+            "format": "uuid"
+          },
+          "inventorySha256": {
+            "type": "string",
+            "description": "SHA-256 of the ordered inventory JSON supplied at staging"
+          },
           "videoId": {
             "type": "string",
             "description": "UUIDv4 identifier of the video being transcoded",
@@ -2470,7 +2555,7 @@
           },
           "masterKey": {
             "type": "string",
-            "description": "Cloud storage key for generated master HLS m3u8 playlist",
+            "description": "Exact master playlist key. Only a pre-cutover failure may omit it or send an empty string.",
             "example": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8"
           },
           "totalDuration": {
@@ -2519,7 +2604,6 @@
         },
         "required": [
           "videoId",
-          "masterKey",
           "totalDuration",
           "renditions",
           "transcodedSize",

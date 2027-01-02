@@ -13,7 +13,7 @@ Vedora exposes an enterprise RESTful API served under `/api/v1`, fully documente
 | 📘 **[Swagger UI & OpenAPI Setup Guide](docs/api-docs/SWAGGER_GUIDE.md)** | Swagger configuration (`main.ts`), interactive UI guide, decorator standards, and automated CI test pipeline. |
 | 📋 **[Schemas & Data Models Reference](docs/api-docs/SCHEMAS_AND_MODELS.md)** | Complete dictionary of all 24 DTOs, request bodies, response models, validation constraints, and examples. |
 | 🔐 **[Authentication & Authorization Guide](docs/api-docs/AUTHENTICATION.md)** | DualAuthGuard internals, Clerk JWTs, Argon2id API key hashing, multi-tier caching (LRU + Redis), and code samples. |
-| ⚡ **[Webhooks & Events Reference](docs/api-docs/WEBHOOKS_AND_EVENTS.md)** | Transcoder HMAC-SHA256 signatures, idempotency, and local simulation instructions. |
+| ⚡ **[Webhooks & Events Reference](WEBHOOKS_AND_EVENTS.md)** | Transcoder HMAC-SHA256 signatures, idempotency, and local simulation instructions. |
 | 🌐 **[Raw OpenAPI 3.0 Specification](docs/openapi.json)** | Statically exported, version-controlled OpenAPI JSON schema (109 KB). |
 
 ---
@@ -373,34 +373,17 @@ The owner may retry a failed video. A 200 response returns the reserved video wi
 
 ---
 
+#### `GET /api/v1/storage/hls/{path}`
+
+Use the player’s returned `streamUrl`. Resolve variant and segment URIs relative to their parent playlist. The gateway checks the published pointer, recorded object and pinned bytes on every generation request. Full reads return 200. A single satisfiable `Range` returns 206 and an unsatisfiable range returns 416. Missing or unpublished assets return 404. Unavailable verification or corrupt content can return 503. Missing playlists cannot serve raw previews. Legacy masters and explicit raw preview URLs remain supported. [Deployment prerequisites](../decisions/ADR-024-artifact-publication.md#deployment-and-rollback) and [failure evidence](../bug-fixes/BUG-029-artifact-publication.md).
+
 ### 6. Transcoding Engine (`/api/v1/transcoder`)
 
 > 📸 **Execution Evidence**: Real-world worker terminal execution logs (Redis job claiming, FFprobe metadata analysis, multi-resolution ladder packaging) are captured in **[Transcoding Execution Logs](../assets/screenshots/transcoding-logs.png)**.
 
 #### `POST /api/v1/transcoder/webhook`
-- **Auth**: Public endpoint authenticated via HMAC-SHA256 signature ([`ADR-008`](docs/decisions/ADR-008-hls-transcoding-and-rendition-ladder.md)).
-- **Header**: `x-transcoder-signature: <hmac_hex>`
-- **Request Body**: [`TranscoderWebhookDto`](services/src/modules/transcoder/dto/transcoder-webhook.dto.ts)
-  ```json
-  {
-    "videoId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
-    "masterKey": "videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/master.m3u8",
-    "totalDuration": 120,
-    "renditions": ["720p", "1080p"],
-    "transcodedSize": 142606336,
-    "attempt": 4,
-    "status": "completed"
-  }
-  ```
-- **Response**: `200 OK` — [`TranscoderWebhookResponseDto`](services/src/modules/transcoder/dto/transcoder-response.dto.ts#L3-L16)
-  ```json
-  {
-    "success": true,
-    "message": "Video marked ready"
-  }
-  ```
 
-Echo the exact dispatched `attempt` including values above three. Inspect `success` even on HTTP 200. A live database lease blocks external results. [BUG-020](../bug-fixes/BUG-020-lease-ownership.md) explains the guard. See [callback behavior](WEBHOOKS_AND_EVENTS.md#response).
+Sign the raw JSON with HMAC-SHA256. Send the exact version 1 staged result for either outcome. The migration marker limits legacy callbacks to pre-cutover attempts. Inspect success on HTTP 200 and preserve the receipt for safe replay. See [the payload and retry contract](WEBHOOKS_AND_EVENTS.md#request-payload-transcoderwebhookdto) and [schema](SCHEMAS_AND_MODELS.md#transcoderwebhookdto).
 
 #### `POST /api/v1/transcoder/process/:videoId`
 - **Auth**: Protected by [`DualAuthGuard`](services/src/guards/dual-auth.guard.ts).
@@ -468,7 +451,7 @@ Clients that previously assumed unconditional acceptance must handle these outco
   {
     "videoId": "3fa85f64-5717-4562-b3fc-2c963f66afa6",
     "title": "Vedora Direct Upload Tutorial",
-    "streamUrl": "http://localhost:8080/api/v1/storage/stream?key=videos%2F3fa85f64-5717-4562-b3fc-2c963f66afa6%2Fmaster.m3u8",
+    "streamUrl": "http://localhost:8080/api/v1/storage/hls/videos/3fa85f64-5717-4562-b3fc-2c963f66afa6/a0b1c2d3-e4f5-4a6b-8c9d-0e1f2a3b4c5d/master.m3u8",
     "primaryColor": "#3b82f6",
     "controlBarBg": "rgba(0, 0, 0, 0.7)",
     "playIconStyle": "default",

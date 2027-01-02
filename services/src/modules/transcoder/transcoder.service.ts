@@ -1,4 +1,21 @@
-import { TranscodeFailure, classifyFailure, failureSummary } from './retry-policy';
+import {
+  buildInventory,
+  dependencyOrder,
+  verifyAsset,
+  validateGraph,
+  type Receipt,
+} from './artifact-inventory';
+import {
+  callbackIdentity,
+  loadPublication,
+  stagePublication,
+  publishGeneration,
+} from './artifact.store';
+import {
+  TranscodeFailure,
+  classifyFailure,
+  failureSummary,
+} from './retry-policy';
 import {
   commitFailure,
   purgeExpiredEvidence,
@@ -28,6 +45,7 @@ import {
   sql,
   type SQL,
 } from 'drizzle-orm';
+import type { PgUpdateSetSource } from 'drizzle-orm/pg-core';
 import * as crypto from 'crypto';
 import * as fs from 'fs';
 import * as path from 'path';
@@ -54,7 +72,10 @@ import {
   workerGuard,
 } from './job-lifecycle';
 import { TranscodeJobData } from './dto/transcode-job.dto';
-import { TranscoderWebhookDto } from './dto/transcoder-webhook.dto';
+import {
+  legacyFailureWithoutMaster,
+  TranscoderWebhookDto,
+} from './dto/transcoder-webhook.dto';
 import {
   FfmpegService,
   STANDARD_RENDITION_LADDER,
@@ -467,11 +488,7 @@ export class TranscoderService implements OnModuleInit {
     let renewalTimer: NodeJS.Timeout | null = null;
     let executing = false;
     let committingReady = false;
-    const jobDir = path.join(
-      os.tmpdir(),
-      'vedora-jobs',
-      `${videoId}-${Date.now()}`,
-    );
+    const jobDir = path.join(os.tmpdir(), 'vedora-jobs', crypto.randomUUID());
     let cleanupNeeded = false;
 
     try {
@@ -482,6 +499,8 @@ export class TranscoderService implements OnModuleInit {
           status: 'processing',
           enqueue_state: 'processing',
           active_job_id: lockToken,
+          expected_generation_id: null,
+          legacy_callback_attempt: null,
           heartbeat_lease: leaseExpiry(videoId),
           last_error: null,
           updated_at: sql`clock_timestamp()`,
@@ -588,24 +607,11 @@ export class TranscoderService implements OnModuleInit {
       const inputPath = path.join(jobDir, 'source.mp4');
 
       // Retrieve source video through storage abstraction
-      let hasInput = await this.storageService.downloadObjectToFile(
+      const hasInput = await this.storageService.downloadObjectToFile(
         storageKey,
         inputPath,
         true,
       );
-
-      if (!hasInput) {
-        const fallbackPath = path.join(
-          process.cwd(),
-          'storage_local',
-          'objects',
-          storageKey.replace(/[/\\]/g, '_'),
-        );
-        if (fs.existsSync(fallbackPath) && fs.statSync(fallbackPath).size > 0) {
-          fs.copyFileSync(fallbackPath, inputPath);
-          hasInput = true;
-        }
-      }
 
       if (
         !hasInput ||
@@ -660,79 +666,72 @@ export class TranscoderService implements OnModuleInit {
         );
       }
 
-      // Upload real generated HLS files to storage
-      for (const file of transcodeResult.generatedFiles) {
-        if (!isLockValid) {
-          throw new TranscodeFailure(
-            'ownership_lost',
-            `Lock lost during storage upload for video ${videoId}`,
-          );
-        }
-        let currentLockOwner: string | null = null;
-        try {
-          currentLockOwner = await this.redisService.get(lockKey);
-        } catch {
-          currentLockOwner = null;
-        }
-        if (currentLockOwner !== lockToken) {
-          throw new TranscodeFailure(
-            'ownership_lost',
-            `Distributed lock lost during storage upload for video ${videoId}`,
-          );
-        }
-        const fileBuf = fs.readFileSync(file.absolutePath);
-        const uploadKey = `videos/${videoId}/${file.relativePath}`;
-        const uploadRes = await this.storageService.uploadDirectBuffer(
-          uploadKey,
-          fileBuf,
-          file.contentType,
-        );
-        if (!uploadRes || uploadRes.success === false) {
-          throw new TranscodeFailure(
-            'unknown',
-            'Failed to upload transcoded asset to storage',
-          );
-        }
-      }
-
-      const masterManifestKey = `videos/${videoId}/master.m3u8`;
-
-      // Verify master playlist was generated
       if (!transcodeResult.masterPlaylistContent) {
-        throw new Error(
-          'Master playlist content missing after FFmpeg execution',
-        );
+        throw new Error('Master playlist content missing after FFmpeg execution');
+      }
+      const names = targetRenditions.map((r) => r.name);
+      const assets = await buildInventory(
+        transcodeResult.generatedFiles,
+        names,
+      );
+      const origin = this.storageService.artifactOrigin();
+      const receipt = await this.db.transaction((tx) =>
+        stagePublication(
+          tx,
+          { video_id: videoId, attempt: targetAttempt, ...origin },
+          assets,
+          {
+            totalDuration: transcodeResult.probedDuration || duration || 0,
+            renditions: names,
+          },
+          lockToken,
+        ),
+      );
+      const assertOwner = async () => {
+        const current = await this.redisService.get(lockKey).catch(() => null);
+        if (!isLockValid || current !== lockToken)
+          throw new TranscodeFailure(
+            'ownership_lost',
+            'Distributed lock lost during storage upload for video ' + videoId,
+          );
+      };
+      // Every file is validated against its staged hash and durably read
+      // back by putArtifact before the next dependency level is visible.
+      const files = transcodeResult.generatedFiles.map((file, i) => ({
+        file,
+        asset: assets[i],
+      }));
+      files.sort(
+        (a, b) =>
+          dependencyOrder(a.file.relativePath) -
+          dependencyOrder(b.file.relativePath),
+      );
+      for (const { file, asset } of files) {
+        await assertOwner();
+        const bytes = await fs.promises.readFile(file.absolutePath);
+        verifyAsset(asset, bytes);
+        const key =
+          'videos/' +
+          videoId +
+          '/' +
+          receipt.generationId +
+          '/' +
+          asset.relative_path;
+        await this.storageService.putArtifact(origin, key, bytes);
       }
 
-      if (!isLockValid) {
-        throw new TranscodeFailure(
-          'ownership_lost',
-          `Lock lost before final status transition for video ${videoId}`,
-        );
-      }
-
-      // A failed ready write leaves the processing copy for 1.1 recovery.
-      // It is not evidence of a failed media execution.
+      await assertOwner();
+      // Failure to acknowledge a commit is not a failed media execution.
+      // Recovery checks the durable winner before retiring the delivery.
       committingReady = true;
-      // Database Fencing on Ready: worker can only mark ready if attempt matches
-      const [fencedReady] = await this.db
-        .update(schema.videos)
-        .set({
-          ...terminalFields('ready'),
-          master_m3u8_key: masterManifestKey,
-          transcoded_size: transcodeResult.totalTranscodedBytes,
-          duration: transcodeResult.probedDuration || duration || 0,
-          resolutions: targetRenditions.map((r) => r.name),
-        })
-        .where(workerGuard(videoId, targetAttempt, lockToken))
-        .returning({ id: schema.videos.id });
-
-      if (!fencedReady) {
+      const promoted = await this.db.transaction((tx) =>
+        publishGeneration(tx, receipt, origin, lockToken),
+      );
+      if (!promoted)
         throw new TranscodeFailure(
           'ownership_lost',
-          `Database fencing prevented commit: video ${videoId} attempt ${targetAttempt} is no longer owned by this worker.`,
+          'Database fencing prevented commit for video ' + videoId,
         );
-      }
 
       onTerminal?.();
       this.logger.log(
@@ -933,76 +932,158 @@ export class TranscoderService implements OnModuleInit {
       );
     }
 
-    const targetAttempt = dto.attempt;
-    // Retries can publish to the same master key. Identity must match too.
-    if (video.status === 'ready') {
-      if (
-        dto.status === 'completed' &&
-        dto.masterKey?.endsWith('.m3u8') &&
-        video.attempt === targetAttempt &&
-        video.master_m3u8_key === dto.masterKey
-      ) {
-        return { success: true, message: 'Video already ready (idempotent)' };
-      }
-      return { success: false, message: 'Fenced out: video already ready' };
-    }
-
-    if (dto.status === 'failed') {
-      const marked = await this.markWebhookJobFailed(
-        dto.videoId,
-        'external failure',
-        targetAttempt,
-      );
-      if (!marked) {
-        this.logger.warn(
-          `Webhook failure registration for video ${dto.videoId} fenced out (attempt ${targetAttempt}).`,
-        );
-        return {
-          success: false,
-          message: 'Fenced out: failure not registered',
-        };
-      }
-      return { success: false, message: 'Transcoding failure registered' };
-    }
-
-    // Confirm that masterKey exists and is properly formed
-    if (!dto.masterKey || !dto.masterKey.endsWith('.m3u8')) {
+    const { videoId, attempt } = dto;
+    const refused = {
+      success: false,
+      message:
+        dto.status === 'failed'
+          ? 'Fenced out: failure not registered'
+          : 'Fenced out: active worker holds lease, video not in processing state, or callback evidence changed',
+    };
+    if (video.attempt !== attempt) return refused;
+    if (
+      video.status === 'processing' &&
+      dto.status === 'completed' &&
+      !dto.masterKey?.endsWith('.m3u8')
+    ) {
       throw new BadRequestException('Invalid master manifest key format');
     }
-
-    // The database owns the lease decision even when Redis is unavailable.
-    const [fencedReady] = await this.db
-      .update(schema.videos)
-      .set({
-        ...terminalFields('ready'),
-        master_m3u8_key: dto.masterKey,
-        duration: dto.totalDuration,
-        transcoded_size: BigInt(dto.transcodedSize),
-      })
-      .where(callbackGuard(dto.videoId, targetAttempt))
-      .returning({ id: schema.videos.id });
-
-    if (!fencedReady) {
-      const [latest] = await loadVideo();
+    const legacy =
+      dto.receiptVersion === undefined &&
+      dto.generationId === undefined &&
+      dto.inventorySha256 === undefined;
+    let receipt: Receipt | undefined;
+    if (legacy) {
       if (
-        latest?.status === 'ready' &&
-        latest.attempt === targetAttempt &&
-        latest.master_m3u8_key === dto.masterKey
-      ) {
-        return { success: true, message: 'Video already ready (idempotent)' };
-      }
-      this.logger.warn(
-        `Webhook ready registration for video ${dto.videoId} fenced out: video is no longer in processing state, attempt changed, or active worker holds lease.`,
-      );
-      return {
-        success: false,
-        message:
-          'Fenced out: active worker holds lease, video not in processing state, or attempt changed',
+        video.legacy_callback_attempt !== attempt ||
+        video.expected_generation_id ||
+        (!legacyFailureWithoutMaster(dto) &&
+          dto.masterKey !== 'videos/' + videoId + '/master.m3u8')
+      )
+        return refused;
+    } else {
+      if (
+        dto.receiptVersion !== 1 ||
+        !dto.generationId ||
+        !dto.inventorySha256 ||
+        dto.generationId !== video.expected_generation_id ||
+        dto.masterKey !==
+          'videos/' + videoId + '/' + dto.generationId + '/master.m3u8' ||
+        (dto.status === 'completed' && dto.errorMessage !== undefined)
+      )
+        return refused;
+      receipt = {
+        ...dto,
+        masterKey: dto.masterKey,
+        receiptVersion: 1,
+        generationId: dto.generationId,
+        inventorySha256: dto.inventorySha256,
       };
     }
 
-    this.logger.log(`Webhook: video ${dto.videoId} marked ready`);
+    const replay = async (current: typeof video) => {
+      if (
+        current?.status !== 'ready' ||
+        dto.status !== 'completed' ||
+        current.attempt !== attempt ||
+        current.master_m3u8_key !== dto.masterKey ||
+        current.duration !== dto.totalDuration ||
+        current.transcoded_size !== BigInt(dto.transcodedSize) ||
+        JSON.stringify(current.resolutions) !== JSON.stringify(dto.renditions)
+      )
+        return refused;
+      if (receipt) {
+        if (
+          current.expected_generation_id !== receipt.generationId ||
+          !(await loadPublication(this.db, receipt, 'published'))
+        )
+          return refused;
+      } else if (
+        current.legacy_callback_attempt !== attempt ||
+        current.expected_generation_id
+      )
+        return refused;
+      return { success: true, message: 'Video already ready (idempotent)' };
+    };
+    if (video.status === 'ready') return replay(video);
+    if (video.status !== 'processing') return refused;
 
+    if (dto.status === 'failed') {
+      const marked = await this.markWebhookJobFailed(
+        videoId,
+        'external failure',
+        attempt,
+        receipt,
+      );
+      if (!marked) return refused;
+      return { success: false, message: 'Transcoding failure registered' };
+    }
+    if (dto.status !== 'completed') return refused;
+
+    let ready: boolean;
+    if (receipt) {
+      const [eligible] = await this.db
+        .select({ id: schema.videos.id })
+        .from(schema.videos)
+        .where(
+          and(
+            callbackGuard(videoId, attempt),
+            callbackIdentity(videoId, attempt, receipt),
+          ),
+        )
+        .limit(1);
+      if (!eligible) return replay((await loadVideo())[0]);
+      const staged = await loadPublication(this.db, receipt, 'staged');
+      if (!staged) return replay((await loadVideo())[0]);
+      // A signed callback is a notification. Verify each object from the
+      // origin staged by the dispatcher, outside the promotion transaction.
+      const manifests = new Map<string, Buffer>();
+      for (const asset of staged.assets) {
+        const key =
+          'videos/' +
+          videoId +
+          '/' +
+          receipt.generationId +
+          '/' +
+          asset.relative_path;
+        let bytes: Buffer;
+        try {
+          bytes = await this.storageService.readArtifact(staged.origin, key);
+        } catch {
+          throw new ServiceUnavailableException(
+            'Artifact verification unavailable',
+          );
+        }
+        try {
+          verifyAsset(asset, bytes);
+        } catch {
+          return refused;
+        }
+        if (asset.relative_path.endsWith('.m3u8'))
+          manifests.set(asset.relative_path, bytes);
+      }
+      try {
+        validateGraph(staged.assets, manifests, dto.renditions);
+      } catch {
+        return refused;
+      }
+      const expected = receipt;
+      ready = await this.db.transaction((tx) =>
+        publishGeneration(tx, expected, staged.origin),
+      );
+    } else {
+      ready = await this.commitCallback(
+        and(callbackGuard(videoId, attempt), callbackIdentity(videoId, attempt)),
+        {
+          ...terminalFields('ready'),
+          master_m3u8_key: dto.masterKey,
+          duration: dto.totalDuration,
+          transcoded_size: BigInt(dto.transcodedSize),
+          resolutions: dto.renditions,
+        },
+      );
+    }
+    if (!ready) return replay((await loadVideo())[0]);
     return { success: true, message: 'Video marked ready' };
   }
 
@@ -1097,11 +1178,41 @@ export class TranscoderService implements OnModuleInit {
     videoId: string,
     reason: string,
     attempt: number,
+    receipt?: Receipt,
   ): Promise<boolean> {
-    const guard = callbackGuard(videoId, attempt);
+    const guard = and(
+      callbackGuard(videoId, attempt),
+      callbackIdentity(videoId, attempt, receipt),
+    );
     if (retryEnabled())
       return commitFailure(this.db, guard, 'callback', 'callback');
-    return this.failJob(guard, failureSummary(new TranscodeFailure('callback')));
+    return this.commitCallback(
+      guard,
+      terminalFields('failed', failureSummary(new TranscodeFailure('callback'))),
+    );
+  }
+
+  // PostgreSQL can evaluate NOT EXISTS before waiting for a cleanup writer.
+  // Recheck the full guard in a fresh statement after acquiring the video lock.
+  private async commitCallback(
+    guard: SQL | undefined,
+    values: PgUpdateSetSource<typeof schema.videos>,
+  ): Promise<boolean> {
+    if (!guard) return false;
+    return this.db.transaction(async (tx) => {
+      const [locked] = await tx
+        .select({ id: schema.videos.id })
+        .from(schema.videos)
+        .where(guard)
+        .for('update');
+      if (!locked) return false;
+      const [updated] = await tx
+        .update(schema.videos)
+        .set(values)
+        .where(guard)
+        .returning({ id: schema.videos.id });
+      return Boolean(updated);
+    });
   }
 
   async markSweeperJobFailed(

@@ -1750,6 +1750,14 @@ A01 resumed verification after an interruption with the same base and restarted 
 
 Final regression used all four backend CI settings in process. A04 passed 355 tests across 23 suites, the Nest build and 29 additional integration cases. A01 verified zero failures and zero skipped tests in both reports and identical OpenAPI blobs. With 11 SDK tests, 395 local tests passed. The separate lifecycle suite used disposable PostgreSQL and Redis, now stopped. No production migration or live Neon verification was performed. Phase B awaits acceptance.
 
+## Goal 1.3 Phase C
+
+2027-01-02 — After [Phase B integration](v2/PROGRESS.md#goal-13-phase-b), A01 integrated C04–C06 to prevent stale overwrites, conflicting signed results and premature playback. [ADR-024](decisions/ADR-024-artifact-publication.md) describes guarded publication and private origin requirements. [BUG-029](bug-fixes/BUG-029-artifact-publication.md) details the PostgreSQL race, parser and legacy fixes, test corrections and Swagger repair.
+
+A02 updated migration 0011 and schema, artifact store and inventory, FFmpeg and transcoder services, webhook controller and DTO, artifact origin, storage service and controller, player settings and configuration examples. A03 updated the lifecycle workflow. A04 covered real FFmpeg output, PostgreSQL locking, simulated R2 and local delivery in the worker, player, storage and lifecycle suites, then regenerated OpenAPI. A05 passed re-review through Q4. A06 synchronized the architecture and operating guides.
+
+[Integrated verification](v2/PROGRESS.md#goal-13-phase-c) passed 389 backend tests, 84 lifecycle cases, 13 SDK tests, backend and SDK builds, dashboard build and landing lint and build. Ten pre-existing test type diagnostics remain. Live bucket isolation and CDN routing have no deployment evidence. No rollout, deletion or Phase D work.
+
 ## Goal 1.3 Phase B
 
 2027-01-01 — Following [Phase A integration and approved cleanup](v2/PROGRESS.md#goal-13-phase-a), A01 coordinated the [C01–C03](v2/plans/goal-1.3.md#finding-register) implementation begun on December 31. Holding SQL locks during provider calls could strand storage without a usable identity. [ADR-023](decisions/ADR-023-recoverable-uploads.md) compares the alternatives and records the chosen reservation, provider verification and fenced apply sequence. Unknown creation outcomes stay isolated. [BUG-028](bug-fixes/BUG-028-recoverable-uploads.md) traces files, failures, fixes, independent review and limits.

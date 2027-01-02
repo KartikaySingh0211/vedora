@@ -153,9 +153,9 @@ Supply the optional `Idempotency-Key` once to repeat an identical initialization
 #### Example 2: Stream Video with HTTP Byte-Range (`GET /api/v1/storage/stream`)
 1. Expand the `Storage` tag and click `GET /api/v1/storage/stream`.
 2. Click **Try it out**.
-3. Under `key`, enter: `videos/sample-video-id/master.m3u8`.
-4. Under `Range`, enter: `bytes=0-1048575`.
-5. Click **Execute**. Swagger UI displays the response stream and confirms the `206 Partial Content` status with `Content-Range: bytes 0-1048575/104857600`.
+3. Supply the exact published segment key from the inventory.
+4. Request `Range: bytes=0-99` on a segment larger than 100 bytes. Confirm 206 and the first 100 bytes.
+5. Check the [HLS gateway](README.md) with the full slash-separated path. Fetch the master and resolve every child relative to its parent. Check missing variants return 404. For callbacks use the [signed receipt](WEBHOOKS_AND_EVENTS.md) from a trusted test dispatcher. See [BUG-029](../bug-fixes/BUG-029-artifact-publication.md).
 
 ---
 

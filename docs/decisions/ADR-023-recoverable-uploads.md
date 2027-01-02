@@ -1,6 +1,6 @@
 # ADR-023 — Recoverable multipart uploads
 
-2027-01-01 · Goal 1.3 Phase B · Implemented on the phase branch, acceptance pending
+2027-01-01 · Goal 1.3 Phase B · [Integrated in the goal branch](../v2/PROGRESS.md#goal-13-phase-b)
 
 [Plan C01–C03](../v2/plans/goal-1.3.md#finding-register) · [BUG-028](../bug-fixes/BUG-028-recoverable-uploads.md) · [API](../api-docs/README.md#recovering-an-upload) · [Evidence](../v2/PROGRESS.md#goal-13-phase-b)
 
